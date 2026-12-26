@@ -360,6 +360,125 @@ function patchInverseBindMatrices(glbPath, m3File) {
 }
 
 /**
+ * Material metadata that glTF can't carry over from the converter:
+ * - teamColor: SC2 only blends the team colour where the diffuse layer keeps
+ *   its alpha (colorChannelSetting != 0, i.e. "RGBA"). Layers set to "RGB"
+ *   (colorChannelSetting == 0) ignore the alpha channel — the Siege Tank's
+ *   treads texture has an almost empty alpha and must not be team coloured.
+ * - uvScroll: layers whose uvOffset track is animated (tank treads scroll
+ *   during Walk). Returned as { animName: { materialName: [du, dv] } } in
+ *   UV units per second. glTF material names are "material_<M3 material idx>".
+ */
+function m3MaterialInfo(m3File) {
+  const parser = new M3Parser.Model();
+  parser.load(fs.readFileSync(m3File));
+  const mm = parser.model;
+  const get = (x) => (Array.isArray(x) ? x : (x && typeof x.get === 'function' ? x.get() : x));
+  const str = (r) => {
+    if (r == null) return '';
+    if (typeof r === 'string') return r;
+    const t = r.index && r.index[r.id];
+    return t && typeof t.entries === 'string' ? t.entries : '';
+  };
+  const mats = get(mm.materials && mm.materials[0]) || [];
+  const stcs = get(mm.stc) || [];
+  const trackRefs = new Map(); // animId -> [{ name, stc, type, idx }]
+  for (const stc of stcs) {
+    const name = str(stc.name);
+    const ids = get(stc.animIds) || [];
+    const refs = get(stc.animRefs) || [];
+    for (let i = 0; i < ids.length; i++) {
+      const r = refs[i] >>> 0;
+      const list = trackRefs.get(ids[i]) || [];
+      list.push({ name, stc, type: (r >>> 16) & 0xffff, idx: r & 0xffff });
+      trackRefs.set(ids[i], list);
+    }
+  }
+  const materials = {};
+  const uvScroll = {};
+  mats.forEach((mt, matIdx) => {
+    const matName = 'material_' + matIdx;
+    const dlRef = mt.diffuseLayer;
+    const dl = dlRef && dlRef.entries ? (get(dlRef) || [])[0] : null;
+    materials[matName] = { teamColor: dl ? Number(dl.colorChannelSetting || 0) !== 0 : true };
+    const uvId = dl && dl.uvOffset ? dl.uvOffset.animId : 0;
+    if (!uvId) return;
+    for (const tr of trackRefs.get(uvId) || []) {
+      const blocks = get(tr.stc.sd[tr.type]);
+      const blk = blocks && blocks[tr.idx];
+      if (!blk) continue;
+      const frames = get(blk.keys) || [];
+      const vals = get(blk.values) || [];
+      if (frames.length < 2 || vals.length < 2) continue;
+      const span = (frames[frames.length - 1] - frames[0]) / 1000;
+      if (span <= 1e-6) continue;
+      const a = vals[0];
+      const b = vals[vals.length - 1];
+      const u = (b[0] - a[0]) / span;
+      const v = (b[1] - a[1]) / span;
+      if (Math.abs(u) < 1e-6 && Math.abs(v) < 1e-6) continue;
+      if (!uvScroll[tr.name]) uvScroll[tr.name] = {};
+      uvScroll[tr.name][matName] = [Math.round(u * 1000) / 1000, Math.round(v * 1000) / 1000];
+    }
+  });
+  return { materials, uvScroll };
+}
+
+/**
+ * glTF embeds the model's own textures. Multi-material models (Siege Tank,
+ * Hellion, Thor …) have no clean base-texture overrides, which left the
+ * export's textures/ folder empty — copy the embedded images out as
+ * textures/<material>_<slot>.png instead.
+ */
+function writeEmbeddedTextures(glbPath, outDir, overrides) {
+  if (Object.keys(overrides || {}).length > 0) return 0;
+  const glb = fs.readFileSync(glbPath);
+  if (glb.length < 20 || glb.readUInt32LE(0) !== 0x46546c67) return 0;
+  let off = 12;
+  let json = null;
+  let binOff = -1;
+  while (off + 8 <= glb.length) {
+    const len = glb.readUInt32LE(off);
+    const type = glb.readUInt32LE(off + 4);
+    const dataOff = off + 8;
+    if (type === 0x4e4f534a) json = JSON.parse(glb.toString('utf8', dataOff, dataOff + len));
+    else if (type === 0x004e4942) binOff = dataOff;
+    off = dataOff + len;
+  }
+  if (!json || binOff < 0) return 0;
+  let written = 0;
+  const seen = new Set();
+  (json.materials || []).forEach((mat, mi) => {
+    const m = /^material_(\d+)$/.exec(mat.name || '');
+    const matTag = m ? 'material_' + m[1] : 'material_' + mi;
+    const pbr = mat.pbrMetallicRoughness || {};
+    const slots = [
+      [pbr.baseColorTexture, 'basecolor'],
+      [mat.normalTexture, 'normal'],
+      [mat.emissiveTexture, 'emissive'],
+      [mat.occlusionTexture, 'ao'],
+    ];
+    for (const [ref, label] of slots) {
+      if (!ref) continue;
+      const idx = ref.index !== undefined ? ref.index : ref;
+      const tex = (json.textures || [])[idx];
+      if (!tex || tex.source === undefined) continue;
+      const img = (json.images || [])[tex.source];
+      if (!img || img.bufferView === undefined) continue;
+      const key = matTag + ':' + label;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const bv = json.bufferViews[img.bufferView];
+      const start = binOff + (bv.byteOffset || 0);
+      const ext = img.mimeType === 'image/jpeg' ? '.jpg' : '.png';
+      fs.writeFileSync(path.join(outDir, `${matTag}_${label}${ext}`), glb.subarray(start, start + bv.byteLength));
+      written++;
+    }
+  });
+  return written;
+}
+
+/**
  * Extract everything needed to preview one unit into outDir.
  * job = {
  *   model: { m3, anims: [casc], textures: [casc], baseTextures: {albedo,normal,...} },
@@ -442,6 +561,17 @@ function extractUnit(storagePath, job, outDir) {
   } catch (e) {
     // Keep the converter output if the M3 table can't be read for this model.
   }
+  let matInfo = { materials: {}, uvScroll: {} };
+  try {
+    matInfo = m3MaterialInfo(m3File);
+  } catch (e) {
+    // Fall back to team colour on every material and no UV scroll.
+  }
+  try {
+    writeEmbeddedTextures(glb, texturesOut, overrides);
+  } catch (e) {
+    // The glb still contains the textures even if the copies can't be written.
+  }
 
   const soundsOut = path.join(outDir, 'sounds');
   fs.mkdirSync(soundsOut, { recursive: true });
@@ -486,7 +616,14 @@ function extractUnit(storagePath, job, outDir) {
     sounds: soundResult,
   };
   fs.writeFileSync(path.join(outDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
-  const result = { ok: true, glb, textures: overrides, sounds: soundResult };
+  const result = {
+    ok: true,
+    glb,
+    textures: overrides,
+    sounds: soundResult,
+    materials: matInfo.materials,
+    uvScroll: matInfo.uvScroll,
+  };
   fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify(result, null, 2), 'utf8');
   return result;
 }

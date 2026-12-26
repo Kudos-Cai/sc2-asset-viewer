@@ -40,7 +40,9 @@ const ANIM_PATTERNS := {
 ## 抽取缓存格式版本：helper 的 glb 输出有变化时递增，让旧缓存自动失效。
 ## v2: 逆绑定矩阵改用 M3 自带的 absoluteInverseBoneRestPositions。
 ## v3: 法线贴图覆盖文件从 DXT5nm 打包格式还原为标准 RGB 法线。
-const CACHE_VERSION := 3
+## v4: result.json 增加按材质的队伍色开关与 UV 滚动（坦克履带）信息。
+## v5: 无基础贴图覆盖的模型在 textures/ 中额外写入 glb 内嵌贴图。
+const CACHE_VERSION := 5
 
 var _catalog: Dictionary = {}
 var _profile_id := "melee"
@@ -114,6 +116,12 @@ var _team_toggle: Button
 var _team_color_index := 1
 var _team_enabled := true
 var _team_materials: Array = []
+var _scroll_mats: Array = []
+var _uv_scroll: Dictionary = {}
+var _anim_playing_name := ""
+var _cmd_playlist: Array[String] = []
+var _cmd_playlist_index := 0
+var _cmd_anim_label := ""
 
 var _sound_event_buttons: Dictionary = {}
 var _sound_flow: HFlowContainer
@@ -162,6 +170,7 @@ var _debug_anim_time := -1.0
 var _debug_no_normal := false
 var _debug_no_emissive := false
 var _debug_no_team := false
+var _debug_card := ""
 
 var _theme_accent := Color("#4fd1ff")
 var _theme_bg := Color("#080c12")
@@ -247,6 +256,8 @@ func _ready() -> void:
 			_debug_no_emissive = true
 		elif uargs[i] == "--no-team":
 			_debug_no_team = true
+		elif uargs[i] == "--card" and i + 1 < uargs.size():
+			_debug_card = uargs[i + 1]
 	if _debug_commander != "":
 		for i in _commander_filter.item_count:
 			if _commander_filter.get_item_text(i) == _debug_commander:
@@ -1438,9 +1449,167 @@ func _on_card_clicked(card: Dictionary) -> void:
 	else:
 		if _try_play_transform(card):
 			return
+		if _play_command_anim(card):
+			return
 		var name := str(card.get("name", card.get("face", "")))
 		var cmd := str(card.get("cmd", ""))
 		_status_label.text = "命令: %s %s" % [name, cmd]
+
+
+## 命令卡按钮 → 3D 预览动画：
+## 移动/巡逻 → 行走；停止/原地防御 → 待机；攻击 → 攻击动画及全部开火变体；
+## 其他能力（技能）→ 对应的施法/技能动画。
+func _play_command_anim(card: Dictionary) -> bool:
+	if _anim_player == null:
+		return false
+	var cmd := str(card.get("cmd", ""))
+	var face := str(card.get("face", ""))
+	var label := str(card.get("name", face))
+	var comma := cmd.find(",")
+	var abil := (cmd.substr(0, comma) if comma >= 0 else cmd).strip_edges().to_lower()
+	var act := (cmd.substr(comma + 1) if comma >= 0 else "").strip_edges().to_lower()
+	var fl := face.to_lower()
+	if abil == "stop" or fl == "stop":
+		return _cmd_anim_idle("停止")
+	if abil == "move" and (act == "move" or act == "patrol"):
+		return _cmd_anim_move(label)
+	if abil == "move" and act == "holdpos":
+		return _cmd_anim_idle("原地防御")
+	if abil == "attack" or fl.begins_with("attack"):
+		return _cmd_anim_attack(label)
+	# 建造 / 工作类按钮 → 工作动画（SCV 的 Work、神族/虫族的 Stand Work 等）
+	if abil.find("build") >= 0:
+		return _cmd_anim_work(label)
+	if abil != "":
+		return _cmd_anim_ability(abil, fl, label)
+	return false
+
+
+func _cmd_anim_idle(label: String) -> bool:
+	_cmd_playlist.clear()
+	_cmd_playlist_index = 0
+	var found := _find_anim(["stand_full", "stand", "idle"])
+	if found == "":
+		_anim_player.stop()
+		_anim_playing_name = ""
+		_status_label.text = "%s：已停止" % label
+		return true
+	_select_anim_dropdown(found)
+	_play_anim_clip(found, true)
+	_status_label.text = "%s：%s" % [label, found]
+	return true
+
+
+func _cmd_anim_move(label: String) -> bool:
+	_cmd_playlist.clear()
+	_cmd_playlist_index = 0
+	var found := _find_anim(["walk_full", "run_full", "fly walk_full", "fly walk"])
+	if found == "":
+		for n in _anim_names():
+			var ln := str(n).to_lower()
+			if ln.begins_with("walk") and ln.find("start") < 0 and ln.find("end") < 0:
+				found = str(n)
+				break
+	if found == "":
+		found = _find_anim(["walk", "run"])
+	if found == "":
+		_status_label.text = "%s：该单位没有移动动画" % label
+		return false
+	_select_anim_dropdown(found)
+	_play_anim_clip(found, true)
+	_status_label.text = "%s动画: %s" % [label, found]
+	return true
+
+
+func _cmd_anim_attack(label: String) -> bool:
+	var names := _anim_names()
+	var primary := _find_anim(["attack_full", "attack", "attack 01_full"])
+	if primary == "":
+		_status_label.text = "%s：该单位没有攻击动画" % label
+		return false
+	# 开火变体：Attack 01/02…、Attack Superior/Inferior 等，依次连播展示
+	var extras: Array[String] = []
+	for n in names:
+		var ln := str(n).to_lower()
+		if str(n) == primary or not ln.begins_with("attack"):
+			continue
+		if ln.begins_with("attack start") or ln.begins_with("attack end") or ln.begins_with("attack ready") or ln.find("channel") >= 0:
+			continue
+		extras.append(str(n))
+	extras.sort()
+	if extras.is_empty():
+		_cmd_playlist.clear()
+		_cmd_playlist_index = 0
+		_select_anim_dropdown(primary)
+		_play_anim_clip(primary, true)
+		_status_label.text = "%s动画: %s" % [label, primary]
+		return true
+	var list: Array[String] = [primary]
+	for n in extras:
+		list.append(n)
+	_cmd_playlist = list
+	_cmd_playlist_index = 0
+	_cmd_anim_label = "%s动画" % label
+	_play_playlist_item()
+	return true
+
+
+func _cmd_anim_work(label: String) -> bool:
+	_cmd_playlist.clear()
+	_cmd_playlist_index = 0
+	var found := _find_anim(["work_full", "stand work_full", "work a_full", "work", "stand work"])
+	if found == "":
+		_status_label.text = "%s：没有找到建造/工作动画" % label
+		return false
+	_select_anim_dropdown(found)
+	_play_anim_clip(found, true)
+	_status_label.text = "%s：%s" % [label, found]
+	return true
+
+
+func _cmd_anim_ability(abil: String, face_l: String, label: String) -> bool:
+	_cmd_playlist.clear()
+	_cmd_playlist_index = 0
+	var names := _anim_names()
+	var found := ""
+	# 1) 动画名以技能 ID / 按钮 face 开头（如 Charge → Charge_full）
+	var keys: Array[String] = []
+	for k in [abil, face_l]:
+		if k != "" and not keys.has(k):
+			keys.append(k)
+	for k in keys:
+		for n in names:
+			var ln := str(n).to_lower()
+			if ln.begins_with("attack") or ln.begins_with("walk") or ln.begins_with("spell"):
+				continue
+			if ln == k + "_full" or ln == k or ln.begins_with(k + " ") or ln.begins_with(k + "_"):
+				found = str(n)
+				break
+		if found != "":
+			break
+	# 2) 通用施法动画：Spell / Spell A / Cast
+	if found == "":
+		var prefs: Array[String] = ["spell_full", "spell", "spell a_full", "spell b_full", "spell c_full", "spell 01_full", "cast_full", "cast", "stand spell_full", "channel_full"]
+		for p in prefs:
+			for n in names:
+				if str(n).to_lower() == p:
+					found = str(n)
+					break
+			if found != "":
+				break
+	if found == "":
+		for n in names:
+			var ln := str(n).to_lower()
+			if ln.find("spell") >= 0 and ln.find("end") < 0 and ln.find("start") < 0:
+				found = str(n)
+				break
+	if found == "":
+		_status_label.text = "%s：没有找到对应的技能动画" % label
+		return false
+	_select_anim_dropdown(found)
+	_play_anim_clip(found, true)
+	_status_label.text = "%s（%s）技能动画: %s" % [label, abil, found]
+	return true
 
 
 func _try_play_transform(card: Dictionary) -> bool:
@@ -1783,7 +1952,8 @@ func _show_model_overlay(text: String) -> void:
 	_model_overlay_label.visible = text != ""
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
+	_update_uv_scroll(delta)
 	if _extract_pid != -1:
 		if not OS.is_process_running(_extract_pid):
 			var pid := _extract_pid
@@ -1838,6 +2008,11 @@ func _load_glb(glb_path: String, dir: String, res: Dictionary) -> void:
 		child.queue_free()
 	_anim_player = null
 	_team_materials.clear()
+	_scroll_mats.clear()
+	_uv_scroll = {}
+	_anim_playing_name = ""
+	_cmd_playlist.clear()
+	_cmd_playlist_index = 0
 
 	var doc := GLTFDocument.new()
 	var state := GLTFState.new()
@@ -1855,6 +2030,8 @@ func _load_glb(glb_path: String, dir: String, res: Dictionary) -> void:
 	var aps := scene.find_children("*", "AnimationPlayer", true, false)
 	if not aps.is_empty():
 		_anim_player = aps[0]
+		if not _anim_player.animation_finished.is_connected(_on_anim_finished):
+			_anim_player.animation_finished.connect(_on_anim_finished)
 	_apply_team_materials(scene, dir, res)
 	_fit_camera(scene)
 	_populate_animations()
@@ -1876,6 +2053,15 @@ func _apply_team_materials(root: Node, dir: String, res: Dictionary) -> void:
 	var albedo_tex: Texture2D = _load_optional_texture(dir.path_join("textures").path_join(str(overrides.get("albedo", ""))))
 	var normal_tex: Texture2D = _load_optional_texture(dir.path_join("textures").path_join(str(overrides.get("normal", ""))))
 	var emissive_tex: Texture2D = _load_optional_texture(dir.path_join("textures").path_join(str(overrides.get("emissive", ""))))
+	var mat_info: Dictionary = res.get("materials", {}) if res.get("materials", null) is Dictionary else {}
+	var scroll_info: Dictionary = res.get("uvScroll", {}) if res.get("uvScroll", null) is Dictionary else {}
+	_uv_scroll = scroll_info
+	# 有 UV 滚动轨道的材质名集合（如坦克履带 material_0 / material_2）
+	var scroll_names := {}
+	for anim_name in scroll_info:
+		if scroll_info[anim_name] is Dictionary:
+			for mn in scroll_info[anim_name]:
+				scroll_names[str(mn)] = true
 
 	for node in root.find_children("*", "MeshInstance3D", true, false):
 		var mi := node as MeshInstance3D
@@ -1893,8 +2079,10 @@ func _apply_team_materials(root: Node, dir: String, res: Dictionary) -> void:
 			var albedo_color := Color.WHITE
 			var roughness := 0.75
 			var metallic := 0.0
+			var mat_name := ""
 			if src is BaseMaterial3D:
 				var b := src as BaseMaterial3D
+				mat_name = b.resource_name
 				if at == null:
 					at = b.albedo_texture
 				if nt == null and b.normal_enabled:
@@ -1904,6 +2092,12 @@ func _apply_team_materials(root: Node, dir: String, res: Dictionary) -> void:
 				albedo_color = b.albedo_color
 				roughness = b.roughness
 				metallic = b.metallic
+			elif src != null:
+				mat_name = src.resource_name
+			var allow_team := true
+			var minfo = mat_info.get(mat_name, null)
+			if minfo is Dictionary:
+				allow_team = bool(minfo.get("teamColor", true))
 			mat.set_shader_parameter("albedo_tex", at)
 			mat.set_shader_parameter("normal_tex", nt)
 			mat.set_shader_parameter("emissive_tex", et)
@@ -1915,10 +2109,13 @@ func _apply_team_materials(root: Node, dir: String, res: Dictionary) -> void:
 			mat.set_shader_parameter("roughness_value", roughness)
 			mat.set_shader_parameter("metallic_value", metallic)
 			mat.set_shader_parameter("team_color", _team_color())
-			mat.set_shader_parameter("use_team_color", _team_enabled and not _debug_no_team)
+			mat.set_shader_parameter("use_team_color", _team_enabled and allow_team and not _debug_no_team)
 			mat.set_shader_parameter("team_strength", 1.0)
+			mat.set_shader_parameter("uv_scroll", Vector2.ZERO)
 			mi.set_surface_override_material(si, mat)
-			_team_materials.append(mat)
+			_team_materials.append({"mat": mat, "team": allow_team})
+			if scroll_names.has(mat_name):
+				_scroll_mats.append({"mat": mat, "name": mat_name, "offset": Vector2.ZERO})
 
 
 func _load_optional_texture(path: String) -> Texture2D:
@@ -2043,6 +2240,48 @@ func _populate_animations() -> void:
 	_anim_play_btn.text = "暂停"
 
 
+func _anim_names() -> Array:
+	var out: Array = []
+	if _anim_player != null:
+		for n in _anim_player.get_animation_list():
+			out.append(str(n))
+	return out
+
+
+func _select_anim_dropdown(name: String) -> void:
+	if _anim_select == null:
+		return
+	for i in _anim_select.item_count:
+		if _anim_select.get_item_text(i) == name:
+			_anim_select.select(i)
+			break
+
+
+func _reset_uv_scroll() -> void:
+	for s in _scroll_mats:
+		s.offset = Vector2.ZERO
+		s.mat.set_shader_parameter("uv_scroll", Vector2.ZERO)
+
+
+func _update_uv_scroll(delta: float) -> void:
+	if _scroll_mats.is_empty() or _uv_scroll.is_empty() or _anim_playing_name == "":
+		return
+	if _anim_player == null or not _anim_player.is_playing():
+		return
+	var per_mat = _uv_scroll.get(_anim_playing_name, null)
+	if not (per_mat is Dictionary):
+		return
+	for s in _scroll_mats:
+		var speed = per_mat.get(s.name, null)
+		if speed == null or not (speed is Array) or speed.size() < 2:
+			continue
+		var off: Vector2 = s.offset + Vector2(float(speed[0]), float(speed[1])) * delta
+		off.x = fposmod(off.x, 1.0)
+		off.y = fposmod(off.y, 1.0)
+		s.offset = off
+		s.mat.set_shader_parameter("uv_scroll", off)
+
+
 func _find_anim(patterns: Array) -> String:
 	if _anim_player == null:
 		return ""
@@ -2060,15 +2299,45 @@ func _find_anim(patterns: Array) -> String:
 	return ""
 
 
-func _play_anim_name(name: String) -> void:
+func _play_anim_clip(name: String, loop: bool) -> void:
 	if _anim_player == null or name == "":
 		return
 	var anim := _anim_player.get_animation(name)
 	if anim:
-		anim.loop_mode = Animation.LOOP_LINEAR if _anim_loop.button_pressed else Animation.LOOP_NONE
+		anim.loop_mode = Animation.LOOP_LINEAR if loop else Animation.LOOP_NONE
+	_anim_loop.button_pressed = loop
 	_anim_player.play(name)
 	_anim_player.speed_scale = float(_anim_speed.value)
 	_anim_play_btn.text = "暂停"
+	_anim_playing_name = name
+	_reset_uv_scroll()
+
+
+func _play_anim_name(name: String) -> void:
+	if _anim_player == null or name == "":
+		return
+	_cmd_playlist.clear()
+	_cmd_playlist_index = 0
+	_play_anim_clip(name, _anim_loop.button_pressed)
+
+
+## 连播序列（如攻击 → Attack 01 → Attack Superior …）播完一段后自动接下一段。
+func _on_anim_finished(anim_name: String) -> void:
+	if _cmd_playlist.size() <= 1:
+		return
+	if anim_name != _cmd_playlist[_cmd_playlist_index]:
+		return
+	_cmd_playlist_index = (_cmd_playlist_index + 1) % _cmd_playlist.size()
+	_play_playlist_item()
+
+
+func _play_playlist_item() -> void:
+	if _anim_player == null or _cmd_playlist.is_empty():
+		return
+	var name := _cmd_playlist[_cmd_playlist_index]
+	_select_anim_dropdown(name)
+	_play_anim_clip(name, false)
+	_status_label.text = "%s (%d/%d): %s" % [_cmd_anim_label, _cmd_playlist_index + 1, _cmd_playlist.size(), name]
 
 
 func _on_anim_selected(index: int) -> void:
@@ -2108,7 +2377,7 @@ func _on_team_toggled(on: bool) -> void:
 	_team_toggle.text = "开" if on else "关"
 	for m in _team_materials:
 		if m:
-			m.set_shader_parameter("use_team_color", on)
+			m.mat.set_shader_parameter("use_team_color", on and bool(m.team))
 
 
 func _on_team_swatch(i: int) -> void:
@@ -2118,8 +2387,8 @@ func _on_team_swatch(i: int) -> void:
 	_update_team_swatch_selection()
 	for m in _team_materials:
 		if m:
-			m.set_shader_parameter("team_color", _team_color())
-			m.set_shader_parameter("use_team_color", true)
+			m.mat.set_shader_parameter("team_color", _team_color())
+			m.mat.set_shader_parameter("use_team_color", bool(m.team))
 
 
 func _update_team_swatch_selection() -> void:
@@ -2261,7 +2530,13 @@ func _export_current(dir: String) -> void:
 	if _current_unit.is_empty():
 		return
 	var u := _current_unit
-	var sub := _safe(str(u.get("id", "unit")))
+	# 导出文件夹以“单位 ID_中文名”命名，例如 Marine_陆战队员
+	var id_text := str(u.get("id", "unit")).strip_edges()
+	var name_text := str(u.get("name", "")).strip_edges()
+	var folder := id_text
+	if name_text != "" and name_text.to_lower() != id_text.to_lower():
+		folder = id_text + "_" + name_text
+	var sub := _safe(folder)
 	var dest := dir.path_join(sub)
 	DirAccess.make_dir_recursive_absolute(dest)
 	var src_glb := _extract_dir.path_join("model.glb")
@@ -2394,7 +2669,12 @@ func _debug_capture(path: String) -> void:
 			break
 		await get_tree().create_timer(0.25).timeout
 	await get_tree().create_timer(0.4).timeout
-	if _debug_anim != "" and _anim_player != null:
+	if _debug_card != "" and _anim_player != null:
+		var card := _debug_find_card(_debug_card)
+		if not card.is_empty():
+			_on_card_clicked(card)
+		await get_tree().create_timer(_debug_anim_time if _debug_anim_time > 0.0 else 0.4).timeout
+	elif _debug_anim != "" and _anim_player != null:
 		for i in _anim_select.item_count:
 			if _anim_select.get_item_text(i) == _debug_anim:
 				_anim_select.select(i)
@@ -2406,10 +2686,28 @@ func _debug_capture(path: String) -> void:
 			await get_tree().create_timer(0.4).timeout
 	else:
 		await get_tree().create_timer(0.4).timeout
+	if _debug_export_dir != "":
+		_export_current(_debug_export_dir)
 	var img := get_viewport().get_texture().get_image()
 	if img:
 		img.save_png(path)
 	get_tree().quit()
+
+
+func _debug_find_card(text: String) -> Dictionary:
+	var want := text.to_lower()
+	for pg in _card_pages:
+		if not (pg is Dictionary):
+			continue
+		for c in pg.get("buttons", []):
+			if not (c is Dictionary):
+				continue
+			var face := str(c.get("face", "")).to_lower()
+			var nm := str(c.get("name", "")).to_lower()
+			var cmd := str(c.get("cmd", "")).to_lower()
+			if face == want or nm == want or (cmd != "" and cmd.begins_with(want)):
+				return c
+	return {}
 
 
 func _debug_capture_old(path: String) -> void:

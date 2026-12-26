@@ -16,6 +16,8 @@ uniform float emissive_strength = 1.0;
 uniform float roughness_value = 0.8;
 uniform float metallic_value = 0.0;
 uniform float team_strength = 1.0;
+// 贴图 UV 滚动偏移（坦克履带等：M3 图层 uvOffset 动画有轨道时由主程序驱动）
+uniform vec2 uv_scroll = vec2(0.0);
 
 // 运行时加载的 PNG（ImageTexture）在 Compatibility 渲染器里不会因为
 // source_color 提示自动做 sRGB→线性解码，贴图会整体偏亮发白（虫族尤其明显）。
@@ -26,7 +28,8 @@ vec3 srgb_to_linear(vec3 c) {
 }
 
 void fragment() {
-	vec4 texel = texture(albedo_tex, UV);
+	vec2 uv = UV + uv_scroll;
+	vec4 texel = texture(albedo_tex, uv);
 	vec3 base = srgb_to_linear(texel.rgb) * albedo_color.rgb;
 	if (use_team_color) {
 		vec3 tinted = mix(team_color.rgb, base, texel.a);
@@ -36,10 +39,10 @@ void fragment() {
 	ROUGHNESS = roughness_value;
 	METALLIC = metallic_value;
 	if (has_normal) {
-		NORMAL_MAP = texture(normal_tex, UV).rgb;
+		NORMAL_MAP = texture(normal_tex, uv).rgb;
 		NORMAL_MAP_DEPTH = normal_strength;
 	}
 	if (has_emissive) {
-		EMISSION = srgb_to_linear(texture(emissive_tex, UV).rgb) * emissive_strength;
+		EMISSION = srgb_to_linear(texture(emissive_tex, uv).rgb) * emissive_strength;
 	}
 }
