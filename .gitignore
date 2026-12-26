@@ -1,0 +1,22 @@
+# Godot 编辑器缓存
+.godot/
+
+# 运行时从星际2客户端抽取的素材缓存（含游戏素材，勿提交/分发）
+cache/
+build/cache/
+
+# 导出产物、打包的运行时与数据副本（体积大且含游戏素材）
+build/
+
+# 由本地游戏客户端生成的目录与图标（含游戏素材/文本）
+data/
+
+# helper 的本地依赖、Node 运行时与第三方工具二进制
+helper/node_modules/
+helper/node.exe
+helper/bin/
+
+# 杂项
+*.log
+Thumbs.db
+Desktop.ini
