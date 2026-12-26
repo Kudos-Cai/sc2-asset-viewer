@@ -7,6 +7,11 @@
 - **模型转换**：`m3-to-glb`（m3/m3a → glb，含骨骼、动画、贴图）+ `texconv`（DDS → PNG）
 - **目录生成**：解析各 mod 的 GameData XML（UnitData / ActorData / ModelData / ButtonData / SoundData / WeaponData / EffectData / AbilData / GameStrings）
 
+## 下载
+
+- **Release**：<https://github.com/Kudos-Cai/sc2-asset-viewer/releases> —— 下载 `sc2-asset-viewer-v1.0.0-win64.zip`，解压后双击 `星际2素材查看器.exe`。
+- 压缩包不含任何游戏素材；需要本地已安装《星际争霸2》客户端，首次启动会自动扫描生成目录与图标（约 1–2 分钟）。
+
 ## 直接运行
 
 双击：
