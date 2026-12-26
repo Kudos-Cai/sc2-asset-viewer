@@ -208,7 +208,10 @@ func _ready() -> void:
 
 	if _storage_path == "":
 		_show_model_overlay("未找到星际2客户端\n请在“设置”里选择客户端目录")
-	elif _catalog_build > 0 and _storage_build > 0 and _catalog_build != _storage_build:
+	elif _catalog_build == 0:
+		# 首次运行（或 data 目录被删）：自动扫描客户端生成目录与图标
+		_start_catalog_rebuild()
+	elif _storage_build > 0 and _catalog_build != _storage_build:
 		_start_catalog_rebuild()
 
 	var want_profile := str(_settings.get_value("ui", "profile", "melee"))
@@ -2636,6 +2639,10 @@ func _finish_scan() -> void:
 	_set_profile(_profile_id)
 	if _current_key != "":
 		_select_by_key(_current_key)
+	elif _has_unit("Marine"):
+		_select_by_key("Marine")
+	elif _filtered.size() > 0:
+		_select_unit(_filtered[0])
 	_status_label.text = "GameData 目录已更新"
 
 
