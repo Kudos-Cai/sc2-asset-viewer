@@ -42,7 +42,8 @@ const ANIM_PATTERNS := {
 ## v3: 法线贴图覆盖文件从 DXT5nm 打包格式还原为标准 RGB 法线。
 ## v4: result.json 增加按材质的队伍色开关与 UV 滚动（坦克履带）信息。
 ## v5: 无基础贴图覆盖的模型在 textures/ 中额外写入 glb 内嵌贴图。
-const CACHE_VERSION := 5
+## v6: materials 增加 M3 混合模式（特效材质改用加色/半透明着色器）。
+const CACHE_VERSION := 6
 
 var _catalog: Dictionary = {}
 var _profile_id := "melee"
@@ -171,6 +172,8 @@ var _debug_no_normal := false
 var _debug_no_emissive := false
 var _debug_no_team := false
 var _debug_card := ""
+var _debug_related_index := 0
+var _no_mesh_model := false
 
 var _theme_accent := Color("#4fd1ff")
 var _theme_bg := Color("#080c12")
@@ -261,6 +264,8 @@ func _ready() -> void:
 			_debug_no_team = true
 		elif uargs[i] == "--card" and i + 1 < uargs.size():
 			_debug_card = uargs[i + 1]
+		elif uargs[i] == "--related-index" and i + 1 < uargs.size():
+			_debug_related_index = int(uargs[i + 1])
 	if _debug_commander != "":
 		for i in _commander_filter.item_count:
 			if _commander_filter.get_item_text(i) == _debug_commander:
@@ -2003,13 +2008,17 @@ func _load_model_result(dir: String) -> void:
 	_load_glb(glb, dir, res)
 	if not _preview_mode:
 		_apply_extracted_sounds(res)
-	_show_model_overlay("")
+	if _no_mesh_model:
+		_show_model_overlay("该模型只包含粒子发射器/灯光，暂不支持预览")
+	else:
+		_show_model_overlay("")
 
 
 func _load_glb(glb_path: String, dir: String, res: Dictionary) -> void:
 	for child in _model_root.get_children():
 		child.queue_free()
 	_anim_player = null
+	_no_mesh_model = false
 	_team_materials.clear()
 	_scroll_mats.clear()
 	_uv_scroll = {}
@@ -2028,6 +2037,18 @@ func _load_glb(glb_path: String, dir: String, res: Dictionary) -> void:
 		_show_model_overlay("glb 场景生成失败")
 		return
 	_model_root.add_child(scene)
+	var has_mesh := false
+	for m in scene.find_children("*", "MeshInstance3D", true, false):
+		if (m as MeshInstance3D).mesh != null:
+			has_mesh = true
+			break
+	if not has_mesh:
+		# 纯粒子/灯光特效（如攻城坦克的命中特效）在 glb 里没有网格，无法预览
+		_populate_animations()
+		var nm := _preview_name if _preview_mode else str(_current_unit.get("name", ""))
+		_no_mesh_model = true
+		_model_status.text = "%s · 仅粒子特效" % nm
+		return
 	_place_model(scene)
 
 	var aps := scene.find_children("*", "AnimationPlayer", true, false)
@@ -2052,6 +2073,8 @@ func _load_glb(glb_path: String, dir: String, res: Dictionary) -> void:
 
 func _apply_team_materials(root: Node, dir: String, res: Dictionary) -> void:
 	var shader := load("res://shaders/teamcolor.gdshader")
+	var fx_add_shader := load("res://shaders/effect_add.gdshader")
+	var fx_alpha_shader := load("res://shaders/effect_alpha.gdshader")
 	var overrides: Dictionary = res.get("textures", {})
 	var albedo_tex: Texture2D = _load_optional_texture(dir.path_join("textures").path_join(str(overrides.get("albedo", ""))))
 	var normal_tex: Texture2D = _load_optional_texture(dir.path_join("textures").path_join(str(overrides.get("normal", ""))))
@@ -2098,9 +2121,25 @@ func _apply_team_materials(root: Node, dir: String, res: Dictionary) -> void:
 			elif src != null:
 				mat_name = src.resource_name
 			var allow_team := true
+			var blend := 0
+			var fx_strength := 1.0
 			var minfo = mat_info.get(mat_name, null)
 			if minfo is Dictionary:
 				allow_team = bool(minfo.get("teamColor", true))
+				blend = int(minfo.get("blend", 0))
+				fx_strength = clampf(float(minfo.get("emissive", 1.0)), 0.2, 4.0)
+			# 特效材质（发射/命中/烟雾等）：M3 里是加色或 alpha 混合的自发光贴图，
+			# 不能套用受光照、写深度的队伍色材质。
+			if blend != 0:
+				var fx := ShaderMaterial.new()
+				fx.shader = fx_add_shader if (blend == 2 or blend == 3) else fx_alpha_shader
+				fx.set_shader_parameter("tex", et if et != null else at)
+				fx.set_shader_parameter("strength", fx_strength)
+				fx.set_shader_parameter("uv_scroll", Vector2.ZERO)
+				mi.set_surface_override_material(si, fx)
+				if scroll_names.has(mat_name):
+					_scroll_mats.append({"mat": fx, "name": mat_name, "offset": Vector2.ZERO})
+				continue
 			mat.set_shader_parameter("albedo_tex", at)
 			mat.set_shader_parameter("normal_tex", nt)
 			mat.set_shader_parameter("emissive_tex", et)
@@ -2659,7 +2698,7 @@ func _debug_do_related() -> void:
 	for w in _current_unit.get("weapons", []):
 		var models: Array = w.get("models", [])
 		if not models.is_empty():
-			_preview_related_model(models[0], "")
+			_preview_related_model(models[clampi(_debug_related_index, 0, models.size() - 1)], "")
 			return
 	for a in _current_unit.get("abilities", []):
 		var models: Array = a.get("models", [])

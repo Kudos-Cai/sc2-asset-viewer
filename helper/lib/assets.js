@@ -400,7 +400,13 @@ function m3MaterialInfo(m3File) {
     const matName = 'material_' + matIdx;
     const dlRef = mt.diffuseLayer;
     const dl = dlRef && dlRef.entries ? (get(dlRef) || [])[0] : null;
-    materials[matName] = { teamColor: dl ? Number(dl.colorChannelSetting || 0) !== 0 : true };
+    materials[matName] = {
+      teamColor: dl ? Number(dl.colorChannelSetting || 0) !== 0 : true,
+      // M3 blend: 0 opaque, 1 alpha, 2/3 additive, 4/5 multiply — effects need
+      // additive / alpha blending instead of the lit team-colour shader.
+      blend: Number(mt.blendMode || 0),
+      emissive: Number(mt.emisMult || 1),
+    };
     const uvId = dl && dl.uvOffset ? dl.uvOffset.animId : 0;
     if (!uvId) return;
     for (const tr of trackRefs.get(uvId) || []) {
