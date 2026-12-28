@@ -16,8 +16,15 @@ function resolveStorage(storagePath) {
   if (/^[\x00-\x7f]*$/.test(abs)) return abs;
   const link = path.join(os.tmpdir(), 'sc2viewer_storage_' +
     crypto.createHash('sha1').update(abs).digest('hex').slice(0, 10));
+  // 单位模型和动态头像是两个并行运行的 helper 进程：如果每次都先删除再重建
+  // 同一个 junction，先启动的进程会打不开存储。已有且指向同一目录时直接复用。
+  try {
+    const a = fs.realpathSync.native(link).toLowerCase();
+    const b = fs.realpathSync.native(abs).toLowerCase();
+    if (a === b) return link;
+  } catch (e) { /* junction 不存在或失效，下面重建 */ }
   try { fs.rmdirSync(link); } catch (e) { /* not a junction / absent */ }
-  fs.symlinkSync(abs, link, 'junction');
+  try { fs.symlinkSync(abs, link, 'junction'); } catch (e) { /* 另一进程刚好建好，直接复用 */ }
   return link;
 }
 
