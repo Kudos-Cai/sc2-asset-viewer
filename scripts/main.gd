@@ -43,7 +43,13 @@ const ANIM_PATTERNS := {
 ## v4: result.json 增加按材质的队伍色开关与 UV 滚动（坦克履带）信息。
 ## v5: 无基础贴图覆盖的模型在 textures/ 中额外写入 glb 内嵌贴图。
 ## v6: materials 增加 M3 混合模式（特效材质改用加色/半透明着色器）。
-const CACHE_VERSION := 6
+## v7: 新版 M3（MAT_ v20 / LAYR v26）的材质信息兜底解析，恢复蒙斯克等单位的队伍色。
+## v8: 材质名与护盾外壳隐藏标记（Mat_Immortal_Shield 六边形护盾层不再常驻显示）。
+## v9: 新版 M3 的蒙皮逆绑定矩阵修补（修复 HHHellion 肖像等姿势错乱）。
+## v10: 被跳过 LAYR 表的材质用字节级解析补全漫反射贴图与队伍色遮罩。
+## v11: 视频贴图材质（蒙斯克合作单位的雪花背景）标记隐藏，不再盖住头像。
+## v12: 肖像相机支持挂在父骨骼下的 CameraPortrait（被感染的女妖等）；蒙斯克虫族奴仆头像隐藏视频叠层。
+const CACHE_VERSION := 12
 
 var _catalog: Dictionary = {}
 var _profile_id := "melee"
@@ -86,11 +92,27 @@ var _detail_box: VBoxContainer
 var _detail_icon: TextureRect
 var _detail_name: Label
 var _detail_sub: Label
+var _portrait_panel: PanelContainer
+var _portrait_viewport: SubViewport
+var _portrait_stage: Node3D
+var _portrait_model_root: Node3D
+var _portrait_camera: Camera3D
+var _portrait_player: AnimationPlayer
+var _portrait_label: Label
+var _portrait_team_materials: Array = []
+var _portrait_pid := -1
+var _portrait_key := ""
+var _portrait_dir := ""
+var _portrait_loaded_key := ""
+var _portrait_durs: Dictionary = {}
+var _portrait_pending: Array = []
 var _card_pages: Array = []
 var _card_page_id := ""
 var _card_grid: GridContainer
 var _card_page_label: Label
 var _card_back: Button
+var _card_head: HBoxContainer
+var _card_host: VBoxContainer
 
 var _viewport_container: SubViewportContainer
 var _viewport: SubViewport
@@ -173,6 +195,8 @@ var _debug_no_emissive := false
 var _debug_no_team := false
 var _debug_card := ""
 var _debug_related_index := 0
+var _debug_portrait_yaw := 0.0
+var _debug_portrait_zoom := 1.0
 var _no_mesh_model := false
 
 var _theme_accent := Color("#4fd1ff")
@@ -266,6 +290,10 @@ func _ready() -> void:
 			_debug_card = uargs[i + 1]
 		elif uargs[i] == "--related-index" and i + 1 < uargs.size():
 			_debug_related_index = int(uargs[i + 1])
+		elif uargs[i] == "--portrait-yaw" and i + 1 < uargs.size():
+			_debug_portrait_yaw = float(uargs[i + 1])
+		elif uargs[i] == "--portrait-zoom" and i + 1 < uargs.size():
+			_debug_portrait_zoom = float(uargs[i + 1])
 	if _debug_commander != "":
 		for i in _commander_filter.item_count:
 			if _commander_filter.get_item_text(i) == _debug_commander:
@@ -699,11 +727,16 @@ func _build_center(parent: Control) -> void:
 
 func _build_right_panel(parent: Control) -> void:
 	var panel := PanelContainer.new()
-	panel.custom_minimum_size.x = 350
+	panel.custom_minimum_size.x = 368
 	parent.add_child(panel)
+	var col := VBoxContainer.new()
+	col.add_theme_constant_override("separation", 0)
+	panel.add_child(col)
+
 	var scroll := ScrollContainer.new()
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	panel.add_child(scroll)
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	col.add_child(scroll)
 	var margin := MarginContainer.new()
 	margin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	margin.add_theme_constant_override("margin_left", 4)
@@ -715,6 +748,74 @@ func _build_right_panel(parent: Control) -> void:
 	_detail_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_detail_box.add_theme_constant_override("separation", 6)
 	margin.add_child(_detail_box)
+
+	# 底部指令面板：仿游戏 HUD，动态头像框（实时 3D 肖像）在命令卡网格左侧
+	var hud_pad := MarginContainer.new()
+	hud_pad.add_theme_constant_override("margin_left", 4)
+	hud_pad.add_theme_constant_override("margin_right", 4)
+	hud_pad.add_theme_constant_override("margin_top", 4)
+	hud_pad.add_theme_constant_override("margin_bottom", 4)
+	col.add_child(hud_pad)
+	var hud := VBoxContainer.new()
+	hud.add_theme_constant_override("separation", 4)
+	hud_pad.add_child(hud)
+	_card_head = HBoxContainer.new()
+	_card_head.add_theme_constant_override("separation", 6)
+	hud.add_child(_card_head)
+	var card_title := Label.new()
+	card_title.text = "命令卡"
+	card_title.add_theme_color_override("font_color", _theme_accent)
+	card_title.add_theme_font_size_override("font_size", 14)
+	_card_head.add_child(card_title)
+	_card_page_label = Label.new()
+	_card_page_label.add_theme_color_override("font_color", _theme_muted)
+	_card_page_label.add_theme_font_size_override("font_size", 12)
+	_card_page_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_card_head.add_child(_card_page_label)
+	_card_back = Button.new()
+	_card_back.text = "返回"
+	_card_back.focus_mode = Control.FOCUS_NONE
+	_card_back.custom_minimum_size.x = 56
+	_card_back.visible = false
+	_card_back.pressed.connect(func() -> void: _show_card_page(""))
+	_card_head.add_child(_card_back)
+	var hud_row := HBoxContainer.new()
+	hud_row.add_theme_constant_override("separation", 8)
+	hud.add_child(hud_row)
+
+	# 头像框是竖向长方形（宽高比同游戏 HUD 头像，约 5:8）
+	_portrait_panel = PanelContainer.new()
+	_portrait_panel.custom_minimum_size = Vector2(96, 152)
+	_portrait_panel.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	_portrait_panel.add_theme_stylebox_override("panel", _flat(Color("#0a0f16"), _theme_border, 1, 0))
+	_portrait_panel.visible = false
+	hud_row.add_child(_portrait_panel)
+	var holder := Control.new()
+	holder.custom_minimum_size = Vector2(96, 152)
+	_portrait_panel.add_child(holder)
+	var pvc := SubViewportContainer.new()
+	pvc.stretch = true
+	pvc.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	holder.add_child(pvc)
+	_portrait_viewport = SubViewport.new()
+	_portrait_viewport.size = Vector2i(192, 304)
+	_portrait_viewport.render_target_update_mode = SubViewport.UPDATE_WHEN_VISIBLE
+	pvc.add_child(_portrait_viewport)
+	_setup_portrait_world()
+	_portrait_label = Label.new()
+	_portrait_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_portrait_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_portrait_label.add_theme_color_override("font_color", _theme_muted)
+	_portrait_label.add_theme_font_size_override("font_size", 12)
+	_portrait_label.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_portrait_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	holder.add_child(_portrait_label)
+
+	_card_host = VBoxContainer.new()
+	_card_host.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_card_host.size_flags_vertical = Control.SIZE_SHRINK_BEGIN
+	_card_host.add_theme_constant_override("separation", 4)
+	hud_row.add_child(_card_host)
 
 
 func _build_audio_bar(parent: Control) -> void:
@@ -1319,6 +1420,7 @@ func _update_details(u: Dictionary) -> void:
 		ml.add_theme_color_override("font_color", _theme_muted)
 		ml.add_theme_font_size_override("font_size", 11)
 		_detail_box.add_child(ml)
+	_show_portrait(u)
 
 
 func _add_related_models(parent: Control, models: Array) -> void:
@@ -1349,33 +1451,23 @@ func _add_related_models(parent: Control, models: Array) -> void:
 
 func _add_command_card(u: Dictionary) -> void:
 	_card_pages = u.get("cards", [])
-	_section("命令卡")
+	_card_grid = null
+	for child in _card_host.get_children():
+		child.queue_free()
 	if _card_pages.is_empty():
+		_card_head.visible = false
 		var empty := Label.new()
 		empty.text = "该单位没有命令卡布局"
 		empty.add_theme_color_override("font_color", _theme_muted)
 		empty.add_theme_font_size_override("font_size", 12)
-		_detail_box.add_child(empty)
+		_card_host.add_child(empty)
 		return
-	var head := HBoxContainer.new()
-	head.add_theme_constant_override("separation", 6)
-	_detail_box.add_child(head)
-	_card_page_label = Label.new()
-	_card_page_label.add_theme_color_override("font_color", _theme_muted)
-	_card_page_label.add_theme_font_size_override("font_size", 12)
-	_card_page_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	head.add_child(_card_page_label)
-	_card_back = Button.new()
-	_card_back.text = "返回"
-	_card_back.focus_mode = Control.FOCUS_NONE
-	_card_back.custom_minimum_size.x = 56
-	_card_back.pressed.connect(func() -> void: _show_card_page(""))
-	head.add_child(_card_back)
+	_card_head.visible = true
 	_card_grid = GridContainer.new()
 	_card_grid.columns = 5
 	_card_grid.add_theme_constant_override("h_separation", 4)
 	_card_grid.add_theme_constant_override("v_separation", 4)
-	_detail_box.add_child(_card_grid)
+	_card_host.add_child(_card_grid)
 	_show_card_page("")
 
 
@@ -1411,14 +1503,14 @@ func _show_card_page(page_id: String) -> void:
 				_card_grid.add_child(_make_card_button(by_slot[key]))
 			else:
 				var slot := PanelContainer.new()
-				slot.custom_minimum_size = Vector2(58, 58)
+				slot.custom_minimum_size = Vector2(48, 48)
 				slot.add_theme_stylebox_override("panel", _flat(Color("#0a1018"), Color("#1b2836"), 1, 4))
 				_card_grid.add_child(slot)
 
 
 func _make_card_button(card: Dictionary) -> Control:
 	var b := Button.new()
-	b.custom_minimum_size = Vector2(58, 58)
+	b.custom_minimum_size = Vector2(48, 48)
 	b.focus_mode = Control.FOCUS_NONE
 	b.tooltip_text = _card_tooltip(card)
 	b.add_theme_stylebox_override("normal", _flat(Color("#0f1823"), Color("#283a4e"), 1, 4))
@@ -1974,6 +2066,8 @@ func _process(delta: float) -> void:
 				var q = _extract_queue.pop_front()
 				_extract_queue.clear()
 				_start_extract(q[0], q[1])
+	if _portrait_pid != -1 and not OS.is_process_running(_portrait_pid):
+		_on_portrait_done()
 	if _scan_pid != -1:
 		if _scan_progress_file != "" and FileAccess.file_exists(_scan_progress_file):
 			var txt := FileAccess.get_file_as_string(_scan_progress_file)
@@ -2062,16 +2156,27 @@ func _load_glb(glb_path: String, dir: String, res: Dictionary) -> void:
 	_apply_anim_durations()
 	if _preview_mode and _preview_anim != "" and str(_extract_unit.get("id", "")).begins_with("preview_"):
 		_anim_loop.button_pressed = false
-		for i in _anim_select.item_count:
-			if _anim_select.get_item_text(i) == _preview_anim:
-				_anim_select.select(i)
-				break
-		_play_anim_name(_preview_anim)
+		var want := _resolve_anim_name(_preview_anim)
+		if want != "":
+			for i in _anim_select.item_count:
+				if _anim_select.get_item_text(i) == want:
+					_anim_select.select(i)
+					break
+			_play_anim_name(want)
 	var shown_name := _preview_name if _preview_mode else str(_current_unit.get("name", ""))
 	_model_status.text = "%s · %d 个动画" % [shown_name, _anim_select.item_count if _anim_select else 0]
 
 
 func _apply_team_materials(root: Node, dir: String, res: Dictionary) -> void:
+	_apply_model_materials(root, dir, res, _team_materials, _scroll_mats, true)
+
+
+func _apply_portrait_materials(root: Node, dir: String, res: Dictionary) -> void:
+	# 肖像带镜头光晕/胸灯面片，M3 的发光倍率按 4 倍加色会整片过曝
+	_apply_model_materials(root, dir, res, _portrait_team_materials, [], false, 1.0)
+
+
+func _apply_model_materials(root: Node, dir: String, res: Dictionary, team_out: Array, scroll_out: Array, track_scroll: bool, fx_max: float = 4.0) -> void:
 	var shader := load("res://shaders/teamcolor.gdshader")
 	var fx_add_shader := load("res://shaders/effect_add.gdshader")
 	var fx_alpha_shader := load("res://shaders/effect_alpha.gdshader")
@@ -2080,8 +2185,10 @@ func _apply_team_materials(root: Node, dir: String, res: Dictionary) -> void:
 	var normal_tex: Texture2D = _load_optional_texture(dir.path_join("textures").path_join(str(overrides.get("normal", ""))))
 	var emissive_tex: Texture2D = _load_optional_texture(dir.path_join("textures").path_join(str(overrides.get("emissive", ""))))
 	var mat_info: Dictionary = res.get("materials", {}) if res.get("materials", null) is Dictionary else {}
+	var base_albedo := str(res.get("baseAlbedo", "")).to_lower()
 	var scroll_info: Dictionary = res.get("uvScroll", {}) if res.get("uvScroll", null) is Dictionary else {}
-	_uv_scroll = scroll_info
+	if track_scroll:
+		_uv_scroll = scroll_info
 	# 有 UV 滚动轨道的材质名集合（如坦克履带 material_0 / material_2）
 	var scroll_names := {}
 	for anim_name in scroll_info:
@@ -2120,25 +2227,83 @@ func _apply_team_materials(root: Node, dir: String, res: Dictionary) -> void:
 				metallic = b.metallic
 			elif src != null:
 				mat_name = src.resource_name
-			var allow_team := true
+			# M3 解析失败（部分虫族肖像含新版数据块）时没有材质信息：
+			# 不启用队伍色，避免整块模型被染成纯队伍色。
+			var allow_team := false
 			var blend := 0
 			var fx_strength := 1.0
 			var minfo = mat_info.get(mat_name, null)
+			if minfo is Dictionary and bool(minfo.get("hide", false)):
+				# 护盾外壳等常驻叠层（壁垒卫士的六边形护盾网格）：游戏里只在护盾
+				# 激活/受击时点亮，静态展示时隐藏整个表面。
+				mi.set_surface_override_material(si, _transparent_material())
+				continue
 			if minfo is Dictionary:
 				allow_team = bool(minfo.get("teamColor", true))
 				blend = int(minfo.get("blend", 0))
-				fx_strength = clampf(float(minfo.get("emissive", 1.0)), 0.2, 4.0)
+				fx_strength = clampf(float(minfo.get("emissive", 1.0)), 0.2, fx_max)
+				# 没有漫反射贴图的实体材质（如头盔面罩的反射层 refmarine）不是颜色
+				# 贴图驱动的部件，不参与队伍色染色，否则会被整块染成纯队伍色。
+				var mat_diffuse := str(minfo.get("diffuse", "")).to_lower()
+				if mat_diffuse == "" and blend == 0:
+					allow_team = false
+				# 全局基础贴图只覆盖原本就用它的材质；肖像里独立的背景/道具
+				# 材质（如攻城坦克肖像的 *_bg_diff 背景）仍用 glb 自带的贴图，
+				# 否则背景会错采角色 UV，画面出现一堆重叠的人脸/肢体。
+				if base_albedo != "" and mat_diffuse != base_albedo and src is BaseMaterial3D:
+					var own := src as BaseMaterial3D
+					at = own.albedo_texture
+					nt = own.normal_texture if own.normal_enabled else null
 			# 特效材质（发射/命中/烟雾等）：M3 里是加色或 alpha 混合的自发光贴图，
 			# 不能套用受光照、写深度的队伍色材质。
 			if blend != 0:
+				# 特效面片优先用 glb 材质自带的发光/底色贴图：选定了全局基础贴图
+				# 的模型（如动态肖像）不能拿整张漫反射图去做加色，会整层过曝。
+				var fx_tex: Texture2D = null
+				if src is BaseMaterial3D:
+					var sb := src as BaseMaterial3D
+					fx_tex = sb.emission_texture if sb.emission_texture != null else sb.albedo_texture
+				if fx_tex == null:
+					fx_tex = et if et != null else at
+				if fx_tex == null:
+					# 没有贴图的纯色特效面片（玻璃/能量/光晕等）：套用 hint_default_white
+					# 的着色器会整片纯白（火蝠、不朽者、折跃棱镜等头像被白块盖住）。
+					# 加色/正片类别用 glb 材质里的颜色做无光照纯色面片；alpha 混合的
+					# 无贴图面片通常是贴在镜头前的遮罩/光斑（火蝠面前的面片），隐藏。
+					var add_solid := blend == 2 or blend == 3
+					var flat_col := Color(0, 0, 0, 0)
+					if src is BaseMaterial3D:
+						var sb2 := src as BaseMaterial3D
+						flat_col = sb2.albedo_color
+						if flat_col.r + flat_col.g + flat_col.b < 0.004 and sb2.emission_enabled:
+							flat_col = Color(sb2.emission.r, sb2.emission.g, sb2.emission.b, flat_col.a)
+					if add_solid and flat_col.r + flat_col.g + flat_col.b >= 0.004:
+						var flat := StandardMaterial3D.new()
+						flat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+						flat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+						flat.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+						flat.cull_mode = BaseMaterial3D.CULL_DISABLED
+						flat.disable_receive_shadows = true
+						flat.albedo_color = Color(flat_col.r, flat_col.g, flat_col.b, 1.0)
+						mi.set_surface_override_material(si, flat)
+					else:
+						mi.set_surface_override_material(si, _transparent_material())
+					continue
 				var fx := ShaderMaterial.new()
 				fx.shader = fx_add_shader if (blend == 2 or blend == 3) else fx_alpha_shader
-				fx.set_shader_parameter("tex", et if et != null else at)
+				fx.set_shader_parameter("tex", fx_tex)
 				fx.set_shader_parameter("strength", fx_strength)
 				fx.set_shader_parameter("uv_scroll", Vector2.ZERO)
 				mi.set_surface_override_material(si, fx)
 				if scroll_names.has(mat_name):
-					_scroll_mats.append({"mat": fx, "name": mat_name, "offset": Vector2.ZERO})
+					scroll_out.append({"mat": fx, "name": mat_name, "offset": Vector2.ZERO})
+				continue
+			if at == null:
+				# 无贴图的实体材质（纯色/发光部件，如不朽者眼部）：保留 glb 材质的颜色与
+				# 发光色，不能交给 hint_default_white 的队伍色着色器渲染成白色。
+				if src is BaseMaterial3D:
+					continue
+				mi.set_surface_override_material(si, _transparent_material())
 				continue
 			mat.set_shader_parameter("albedo_tex", at)
 			mat.set_shader_parameter("normal_tex", nt)
@@ -2155,9 +2320,318 @@ func _apply_team_materials(root: Node, dir: String, res: Dictionary) -> void:
 			mat.set_shader_parameter("team_strength", 1.0)
 			mat.set_shader_parameter("uv_scroll", Vector2.ZERO)
 			mi.set_surface_override_material(si, mat)
-			_team_materials.append({"mat": mat, "team": allow_team})
+			team_out.append({"mat": mat, "team": allow_team})
 			if scroll_names.has(mat_name):
-				_scroll_mats.append({"mat": mat, "name": mat_name, "offset": Vector2.ZERO})
+				scroll_out.append({"mat": mat, "name": mat_name, "offset": Vector2.ZERO})
+
+
+# ---------------------------------------------------------------- 动态头像
+
+func _transparent_material() -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.albedo_color = Color(0, 0, 0, 0)
+	return m
+
+func _setup_portrait_world() -> void:
+	var world = _portrait_viewport.world_3d
+	if world == null:
+		world = World3D.new()
+		_portrait_viewport.world_3d = world
+	var env := Environment.new()
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = Color("#0a0f16")
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color("#a9bdd6")
+	env.ambient_light_energy = 0.3
+	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+	env.tonemap_exposure = 0.75
+	world.environment = env
+	_portrait_stage = Node3D.new()
+	_portrait_viewport.add_child(_portrait_stage)
+	var key := DirectionalLight3D.new()
+	key.rotation_degrees = Vector3(-30, -35, 0)
+	key.light_color = Color("#e6ecff")
+	key.light_energy = 0.75
+	_portrait_stage.add_child(key)
+	var rim := DirectionalLight3D.new()
+	rim.rotation_degrees = Vector3(-8, 160, 0)
+	rim.light_color = Color("#6fa8ff")
+	rim.light_energy = 0.4
+	_portrait_stage.add_child(rim)
+	_portrait_camera = Camera3D.new()
+	_portrait_camera.fov = 26.0
+	_portrait_camera.near = 0.02
+	_portrait_camera.far = 100.0
+	_portrait_stage.add_child(_portrait_camera)
+	_portrait_camera.current = true
+	_portrait_model_root = Node3D.new()
+	_portrait_stage.add_child(_portrait_model_root)
+
+
+func _portrait_key_for(u: Dictionary) -> String:
+	return "%s_v%d_%s_portrait_cam4" % [str(_catalog_build), CACHE_VERSION, _safe(str(u.get("id", "")))]
+
+
+func _portrait_set_message(text: String) -> void:
+	if _portrait_label:
+		_portrait_label.text = text
+		_portrait_label.visible = text != ""
+
+
+func _clear_portrait_model() -> void:
+	if _portrait_model_root != null:
+		for c in _portrait_model_root.get_children():
+			c.queue_free()
+	_portrait_player = null
+	_portrait_loaded_key = ""
+	_portrait_team_materials.clear()
+
+
+func _clear_portrait() -> void:
+	_clear_portrait_model()
+	_portrait_key = ""
+	_portrait_set_message("")
+
+
+func _show_portrait(u: Dictionary) -> void:
+	if _portrait_panel == null:
+		return
+	var model: Dictionary = u.get("model", {}) if u.get("model", null) is Dictionary else {}
+	var portrait: Dictionary = model.get("portrait", {}) if model.get("portrait", null) is Dictionary else {}
+	var pm3 := str(portrait.get("m3", "")).to_lower()
+	# 旧目录里仍可能带着转场特效/剧情背景板模型：它们不是真正的肖像，按无头像处理。
+	if pm3 == "" or pm3.find("portraittransition") >= 0 or pm3.find("background_portrait") >= 0 or pm3.find("portraitbackground") >= 0:
+		_portrait_panel.visible = false
+		_clear_portrait()
+		return
+	_portrait_panel.visible = true
+	var key := _portrait_key_for(u)
+	if key == _portrait_loaded_key and _portrait_player != null:
+		return
+	if _portrait_pid != -1:
+		_portrait_pending = [[key, u, portrait]]
+		return
+	_portrait_start(key, u, portrait)
+
+
+func _portrait_start(key: String, u: Dictionary, portrait: Dictionary) -> void:
+	_portrait_key = key
+	_portrait_dir = _cache_dir.path_join("units").path_join(_safe(key))
+	_portrait_durs = portrait.get("animDurations", {}) if portrait.get("animDurations", null) is Dictionary else {}
+	DirAccess.make_dir_recursive_absolute(_portrait_dir)
+	if FileAccess.file_exists(_portrait_dir.path_join("model.glb")) and FileAccess.file_exists(_portrait_dir.path_join("result.json")):
+		_load_portrait(_portrait_dir)
+		return
+	if _storage_path == "":
+		_portrait_set_message("未找到客户端，无法提取头像")
+		return
+	var job_path := _portrait_dir.path_join("job.json")
+	var job := {"model": portrait, "sounds": [], "icon": {}}
+	var f := FileAccess.open(job_path, FileAccess.WRITE)
+	if f == null:
+		_portrait_set_message("无法写入头像任务")
+		return
+	f.store_string(JSON.stringify(job))
+	f.close()
+	_clear_portrait_model()
+	_portrait_set_message("正在提取头像…")
+	_portrait_pid = OS.create_process(_helper_node, PackedStringArray([
+		_helper_js, "extract-unit", _storage_path, job_path, _portrait_dir,
+	]))
+	if _portrait_pid <= 0:
+		_portrait_pid = -1
+		_portrait_set_message("无法启动头像提取")
+
+
+func _on_portrait_done() -> void:
+	_portrait_pid = -1
+	if _portrait_key == _portrait_key_for(_current_unit):
+		_load_portrait(_portrait_dir)
+	if not _portrait_pending.is_empty():
+		var p = _portrait_pending.pop_front()
+		_portrait_pending.clear()
+		if str(p[0]) == _portrait_key_for(_current_unit):
+			_portrait_start(str(p[0]), p[1], p[2])
+		elif not _current_unit.is_empty():
+			_show_portrait(_current_unit)
+
+
+func _load_portrait(dir: String) -> void:
+	_clear_portrait_model()
+	var rtxt := FileAccess.get_file_as_string(dir.path_join("result.json"))
+	var res = JSON.parse_string(rtxt)
+	if not (res is Dictionary) or not res.get("ok", false):
+		_portrait_set_message("头像提取失败")
+		return
+	var glb := str(res.get("glb", dir.path_join("model.glb")))
+	if not FileAccess.file_exists(glb):
+		_portrait_set_message("头像模型不存在")
+		return
+	var doc := GLTFDocument.new()
+	var state := GLTFState.new()
+	if doc.append_from_file(glb, state) != OK:
+		_portrait_set_message("头像加载失败")
+		return
+	var scene := doc.generate_scene(state)
+	if scene == null:
+		_portrait_set_message("头像场景生成失败")
+		return
+	# 有些肖像 m3 只是场景占位（如阿蒙的 AmonEx2Portrait），不含任何网格：
+	# 与其显示一个空黑框，不如当作没有头像隐藏头像框。
+	var has_mesh := false
+	for node in scene.find_children("*", "MeshInstance3D", true, false):
+		var pm := node as MeshInstance3D
+		if pm.mesh != null and pm.mesh.get_surface_count() > 0:
+			has_mesh = true
+			break
+	if not has_mesh:
+		scene.free()
+		_portrait_panel.visible = false
+		_portrait_set_message("")
+		return
+	_portrait_model_root.add_child(scene)
+	_apply_portrait_materials(scene, dir, res)
+	_portrait_player = null
+	for ap in scene.find_children("*", "AnimationPlayer", true, false):
+		_portrait_player = ap
+		break
+	if _portrait_player != null:
+		if not _portrait_durs.is_empty():
+			for nm in _portrait_player.get_animation_list():
+				var base := str(nm)
+				if base.ends_with("_full"):
+					base = base.substr(0, base.length() - 5)
+				var sec = _portrait_durs.get(base, _portrait_durs.get(str(nm), null))
+				if sec == null or float(sec) <= 0.01:
+					continue
+				var anim := _portrait_player.get_animation(str(nm))
+				if anim:
+					anim.length = float(sec)
+		var names := _portrait_player.get_animation_list()
+		var idle := ""
+		for cand in ["stand_full", "stand", "idle", "talk"]:
+			for nm in names:
+				if str(nm).to_lower() == cand:
+					idle = str(nm)
+					break
+			if idle != "":
+				break
+		if idle == "":
+			for nm in names:
+				if str(nm).to_lower().begins_with("stand"):
+					idle = str(nm)
+					break
+		if idle == "" and names.size() > 0:
+			idle = str(names[0])
+		if idle != "":
+			var anim := _portrait_player.get_animation(idle)
+			if anim:
+				anim.loop_mode = Animation.LOOP_LINEAR
+			_portrait_player.play(idle)
+	_frame_portrait(scene, res.get("camera", null))
+	_portrait_loaded_key = _portrait_key
+	_portrait_set_message("")
+
+
+## 肖像模型常附带一块队伍色大背板（只有几个三角形、跨度比头部大得多），
+## 按三角面数占比过滤掉这类离群面片，返回主体包围盒与被排除的面片列表。
+func _portrait_bounds(scene: Node) -> Dictionary:
+	var surfaces: Array = []
+	var total_tris := 0
+	for node in scene.find_children("*", "MeshInstance3D", true, false):
+		var mi := node as MeshInstance3D
+		if mi.mesh == null:
+			continue
+		var xf := mi.global_transform
+		for si in mi.mesh.get_surface_count():
+			var arrays := mi.mesh.surface_get_arrays(si)
+			var verts: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+			if verts.is_empty():
+				continue
+			var idx = arrays[Mesh.ARRAY_INDEX]
+			var tris: int = (idx.size() if idx != null and idx.size() > 0 else verts.size()) / 3
+			var box := AABB(xf * verts[0], Vector3.ZERO)
+			for v in verts:
+				box = box.expand(xf * v)
+			surfaces.append({"box": box, "tris": tris, "diag": box.size.length(), "mi": mi, "si": si})
+			total_tris += tris
+	if surfaces.is_empty():
+		return {"has": false, "box": AABB(), "ignored": []}
+	var core_box := AABB()
+	var has_core := false
+	for s in surfaces:
+		if s.tris * 33 >= total_tris:
+			core_box = s.box if not has_core else core_box.merge(s.box)
+			has_core = true
+	var core_diag: float = core_box.size.length() if has_core else 0.0
+	var box := AABB()
+	var has := false
+	var ignored: Array = []
+	for s in surfaces:
+		if has_core and s.tris * 10 < total_tris and s.diag > core_diag * 1.5:
+			ignored.append(s)
+			continue
+		box = s.box if not has else box.merge(s.box)
+		has = true
+	return {"has": has, "box": box, "ignored": ignored}
+
+
+func _frame_portrait(scene: Node, camera_info: Variant) -> void:
+	if _portrait_camera == null:
+		return
+	var bounds := _portrait_bounds(scene)
+	if not bounds.has:
+		return
+	var box: AABB = bounds.box
+	for s in bounds.ignored:
+		var mi: MeshInstance3D = s.mi
+		var hide := StandardMaterial3D.new()
+		hide.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		hide.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		hide.albedo_color = Color(0, 0, 0, 0)
+		mi.set_surface_override_material(s.si, hide)
+	var target := box.get_center()
+	var zoom := maxf(_debug_portrait_zoom, 0.1)
+	var used_m3_cam := false
+	var cinfo: Dictionary = camera_info if camera_info is Dictionary else {}
+	var cpos = cinfo.get("pos", null)
+	if cpos is Array and cpos.size() == 3:
+		# 肖像 M3 自带游戏内相机（CameraPortrait 骨骼）：直接采用其机位与视野，
+		# 只把目标点对准主体包围盒中心。
+		var p := Vector3(float(cpos[0]), float(cpos[1]), float(cpos[2]))
+		var diag := box.size.length()
+		var pd := p.distance_to(target)
+		if diag > 0.0 and pd > diag * 0.2 and pd < diag * 30.0:
+			var fov_deg := float(cinfo.get("fov", 0.0)) * 180.0 / PI
+			if fov_deg < 3.0 or fov_deg > 120.0:
+				fov_deg = 26.0
+			_portrait_camera.fov = clampf(fov_deg * zoom, 2.0, 150.0)
+			_portrait_camera.global_position = p
+			var fwd_v = cinfo.get("fwd", null)
+			if fwd_v is Array and fwd_v.size() == 3:
+				# 相机朝向直接取肖像 M3 里相机骨骼的旋转（与游戏内肖像一致）
+				var fwd := Vector3(float(fwd_v[0]), float(fwd_v[1]), float(fwd_v[2]))
+				if fwd.length() > 0.1:
+					var up := Vector3.UP
+					var up_v = cinfo.get("up", null)
+					if up_v is Array and up_v.size() == 3:
+						var uv := Vector3(float(up_v[0]), float(up_v[1]), float(up_v[2]))
+						if uv.length() > 0.1 and absf(uv.normalized().dot(fwd.normalized())) < 0.98:
+							up = uv.normalized()
+					_portrait_camera.look_at_from_position(p, p + fwd, up)
+					used_m3_cam = true
+			if not used_m3_cam:
+				_portrait_camera.look_at(target, Vector3.UP)
+				used_m3_cam = true
+	if not used_m3_cam:
+		_portrait_camera.fov = 26.0
+		var half := maxf(box.size.y * 0.55, 0.06)
+		var dist := clampf(half / tan(deg_to_rad(_portrait_camera.fov * 0.5)), 0.2, 50.0) * zoom
+		var basis := Basis.from_euler(Vector3(deg_to_rad(-4.0), deg_to_rad(_debug_portrait_yaw), 0))
+		_portrait_camera.global_position = target + basis * Vector3(0, 0, dist)
+		_portrait_camera.look_at(target, Vector3.UP)
 
 
 func _load_optional_texture(path: String) -> Texture2D:
@@ -2324,6 +2798,25 @@ func _update_uv_scroll(delta: float) -> void:
 		s.mat.set_shader_parameter("uv_scroll", off)
 
 
+## 按名字找动画：先精确匹配，再按后缀/包含匹配。不同皮肤的变形模型前缀不同
+## （原版叫 Morph Start_full，霍纳与汉的 Junker 皮肤叫 Stand Morph Start_full）。
+func _resolve_anim_name(name: String) -> String:
+	if _anim_player == null or name == "":
+		return ""
+	var names := _anim_player.get_animation_list()
+	var low := name.to_lower()
+	for n in names:
+		if str(n).to_lower() == low:
+			return str(n)
+	for n in names:
+		if str(n).to_lower().ends_with(low):
+			return str(n)
+	for n in names:
+		if str(n).to_lower().find(low) >= 0:
+			return str(n)
+	return ""
+
+
 func _find_anim(patterns: Array) -> String:
 	if _anim_player == null:
 		return ""
@@ -2420,6 +2913,9 @@ func _on_team_toggled(on: bool) -> void:
 	for m in _team_materials:
 		if m:
 			m.mat.set_shader_parameter("use_team_color", on and bool(m.team))
+	for m in _portrait_team_materials:
+		if m:
+			m.mat.set_shader_parameter("use_team_color", on and bool(m.team))
 
 
 func _on_team_swatch(i: int) -> void:
@@ -2428,6 +2924,10 @@ func _on_team_swatch(i: int) -> void:
 	_team_toggle.set_pressed_no_signal(true)
 	_update_team_swatch_selection()
 	for m in _team_materials:
+		if m:
+			m.mat.set_shader_parameter("team_color", _team_color())
+			m.mat.set_shader_parameter("use_team_color", bool(m.team))
+	for m in _portrait_team_materials:
 		if m:
 			m.mat.set_shader_parameter("team_color", _team_color())
 			m.mat.set_shader_parameter("use_team_color", bool(m.team))
@@ -2710,8 +3210,8 @@ func _debug_do_related() -> void:
 
 func _debug_capture(path: String) -> void:
 	await get_tree().create_timer(1.0).timeout
-	for i in 40:
-		if _extract_pid == -1 and _extract_queue.is_empty() and _anim_player != null:
+	for i in 120:
+		if _extract_pid == -1 and _extract_queue.is_empty() and _anim_player != null and _portrait_pid == -1:
 			break
 		await get_tree().create_timer(0.25).timeout
 	await get_tree().create_timer(0.4).timeout

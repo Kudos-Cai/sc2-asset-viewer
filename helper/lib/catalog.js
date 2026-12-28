@@ -819,6 +819,43 @@ function resolveActorModelId(cat, candidate) {
   return null;
 }
 
+function resolvePortrait(cat, index, unitId) {
+  const actorId = cat.field('CUnit', unitId, 'Actor') || unitId;
+  const portraitRef = cat.field('CActorUnit', actorId, 'PortraitModel')
+    || cat.field('CActorModel', actorId, 'PortraitModel');
+  if (!portraitRef) return null;
+  const actorTokens = cat.tokens('CActorUnit', actorId);
+  const unitName = cat.attr('CActorUnit', actorId, 'unitName');
+  if (unitName) actorTokens.unitName = unitName;
+  actorTokens.id = actorId;
+  const portraitId = substitute(portraitRef, actorTokens);
+  if (!portraitId) return null;
+  // CModel 的 Model 路径常用 ##id## 模板（Assets\Portraits\<Race>\##id##\##id##.m3）。
+  // 建筑自己的 Portrait 模型（BarracksPortrait、CommandCenterPortrait…）并没有对应的
+  // m3，引擎会显示父级 CModel 的模型——人族建筑是 AdjutantPortrait（副官），星灵建筑
+  // 是 ExecutorPortrait（执行官）等。所以按 CModel 继承链从具体到基础逐个找存在的 m3。
+  const chain = cat.chain('CModel', portraitId).slice().reverse();
+  for (const entry of chain) {
+    const cid = entry.id || portraitId;
+    const tokens = cat.tokens('CModel', cid);
+    for (const [k, v] of Object.entries(actorTokens)) {
+      if (tokens[k] === undefined) tokens[k] = v;
+    }
+    tokens.id = cid;
+    const raw = cat.field('CModel', cid, 'Model');
+    if (!raw) continue;
+    const rel = lower(substitute(raw, tokens));
+    if (rel.indexOf('##') >= 0) continue;
+    // 转场特效（terranportraittransition）和剧情关背景板（*_background_portrait）不是
+    // 真正的单位肖像：切换头像时的电视雪花转场、剧情模式里给角色当背景的平面。
+    // 用这些模型的单位在游戏里没有可用肖像，返回 null 让界面不显示头像框。
+    if (/portraittransition|background_portrait|portraitbackground/.test(rel)) continue;
+    const m3 = pickModelAsset(index, rel);
+    if (m3) return { m3, modelId: cid, anims: [] };
+  }
+  return null;
+}
+
 function modelDetailForId(store, cat, index, modelId, label, kind, cache) {
   if (!modelId) return null;
   if (cache && cache.has(modelId)) {
@@ -1001,11 +1038,28 @@ function resolveCards(store, cat, index, strings, unitId, abilityIndex, effectIn
     if (morphRec) {
       const targetUnit = Object.keys(morphRec.entry.info || {})[0] || '';
       const fam = `${unitId} ${targetUnit}`.toLowerCase();
+      // 变形模型一般按目标单位命名（<TargetUnit>Morph，例如 HellionTankMorph、
+      // HHHellionTankMorph、SiegeTankSiegedMorph）；维京的 CModel 去掉了模式后缀
+      // （VikingFighter → VikingMorph、HHVikingAssault → HHVikingMorph）。
+      // 先按数据里的名字推导，最后才回退到原版模型。
+      const stripMode = (s) => s.replace(/(Fighter|Assault|Sieged|Mode)$/i, '');
+      const morphCandidates = [
+        targetUnit + 'Morph',
+        stripMode(targetUnit) + 'Morph',
+        stripMode(unitId) + 'Morph',
+        unitId + 'Morph',
+      ];
+      if (fam.includes('viking')) morphCandidates.push('VikingMorph');
+      else if (fam.includes('siegetank')) morphCandidates.push('SiegeTankSiegedMorph');
+      else if (fam.includes('hellion') || fam.includes('hellbat')) morphCandidates.push('HellionTankMorph');
       let morphModelId = null;
-      if (fam.includes('siegetank')) morphModelId = 'SiegeTankSiegedMorph';
-      else if (fam.includes('viking')) morphModelId = 'VikingMorph';
-      else if (fam.includes('hellion') || fam.includes('hellbat')) morphModelId = 'HellionTankMorph';
-      if (morphModelId && cat.get('CModel', morphModelId)) {
+      for (const id of morphCandidates) {
+        if (id && id !== 'Morph' && cat.get('CModel', id)) {
+          morphModelId = id;
+          break;
+        }
+      }
+      if (morphModelId) {
         const model = modelDetailForId(store, cat, index, morphModelId,
           '变形动画模型', '变形动画', cache);
         if (model) {
@@ -1154,6 +1208,12 @@ function buildUnit(store, cat, index, strings, trainTimes, unitId, profile, ctx)
   if (!model.m3) return null;
   model.textures = collectM3Textures(store, index, model.m3);
   model.baseTextures = collectBaseTextures(index, model.m3);
+  const portrait = resolvePortrait(cat, index, unitId);
+  if (portrait) {
+    portrait.textures = collectM3Textures(store, index, portrait.m3);
+    portrait.baseTextures = collectBaseTextures(index, portrait.m3);
+    portrait.animDurations = m3SequenceDurations(store, portrait.m3);
+  }
 
   const actorId = model.actor || unitId;
   const nameKey = cat.field('CUnit', unitId, 'Name') || `Unit/Name/${unitId}`;
@@ -1197,6 +1257,7 @@ function buildUnit(store, cat, index, strings, trainTimes, unitId, profile, ctx)
       textures: model.textures,
       baseTextures: model.baseTextures,
       animDurations: m3SequenceDurations(store, model.m3),
+      portrait: portrait || null,
     },
     stats: {
       life,

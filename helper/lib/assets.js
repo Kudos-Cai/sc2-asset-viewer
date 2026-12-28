@@ -6,6 +6,9 @@ const zlib = require('zlib');
 const { spawnSync } = require('child_process');
 const { Storage } = require('@jamiephan/casclib');
 const M3Parser = require('mdx-m3-viewer/dist/cjs/parsers/m3').default;
+const BinaryStream = require('mdx-m3-viewer/dist/cjs/common/binarystream').default;
+const M3IndexEntry = require('mdx-m3-viewer/dist/cjs/parsers/m3/indexentry').default;
+const M3Header = require('mdx-m3-viewer/dist/cjs/parsers/m3/md34').default;
 const { normPath } = require('./catalog');
 
 const HELPER_DIR = path.resolve(__dirname, '..');
@@ -301,9 +304,10 @@ function unpackPackedNormalPng(file) {
  * (m3-to-glb bakes that same R into vertices and root bones).
  */
 function patchInverseBindMatrices(glbPath, m3File) {
-  const parser = new M3Parser.Model();
-  parser.load(fs.readFileSync(m3File));
-  const mm = parser.model;
+  // 用容错解析：新版表（MAT_ v20 / LAYR v26 等）会让严格解析抛错，
+  // 跳过修补时蒙皮会按导出器自算的逆绑定矩阵摆姿势而错乱
+  // （例如 HHHellion 肖像的驾驶舱部件堆在镜头前挡住驾驶员）。
+  const mm = parseM3File(m3File);
   const abs = mm.absoluteInverseBoneRestPositions && mm.absoluteInverseBoneRestPositions.get
     ? mm.absoluteInverseBoneRestPositions.get() : null;
   const bones = mm.bones && mm.bones.get ? mm.bones.get() : null;
@@ -369,9 +373,174 @@ function patchInverseBindMatrices(glbPath, m3File) {
  *   during Walk). Returned as { animName: { materialName: [du, dv] } } in
  *   UV units per second. glTF material names are "material_<M3 material idx>".
  */
+/**
+ * Parse an M3 file into the mdx-m3-viewer model object.
+ * Some newer portraits (zergling, hydralisk, ultralisk…) carry an extra "\0COL"
+ * color-track table that mdx-m3-viewer doesn't know and aborts on. Those tables
+ * aren't needed for materials or the portrait camera, so on failure walk the
+ * index ourselves and skip entries that can't be parsed.
+ */
+function parseM3File(file) {
+  const buf = fs.readFileSync(file);
+  try {
+    const parser = new M3Parser.Model();
+    parser.load(buf);
+    return parser.model;
+  } catch (e) {
+    const stream = new BinaryStream(buf);
+    const index = [];
+    const header = new M3Header();
+    header.load(stream, 11, index);
+    if (header.tag !== 'MD34') throw e;
+    stream.seek(header.offset);
+    for (let i = 0; i < header.entries; i++) {
+      const pos = stream.index;
+      try {
+        index[i] = new M3IndexEntry(stream, index);
+      } catch (err) {
+        index[i] = { tag: '', offset: 0, entries: [], broken: true };
+        stream.seek(pos + 16);
+      }
+    }
+    const modelEntries = index[header.model.id] && index[header.model.id].entries;
+    if (!modelEntries || !modelEntries[0]) throw e;
+    return modelEntries[0];
+  }
+}
+
+const M3_MAT_STRIDE = { 15: 268, 16: 280, 17: 280, 18: 280, 19: 340, 20: 352 };
+
+/**
+ * Byte-level fallback for M3 files whose table versions mdx-m3-viewer doesn't
+ * know (MAT_ v20 / LAYR v26, e.g. Mengsk co-op units): the viewer throws on them
+ * and we'd lose blend mode / team colour masks / diffuse names. Only reads what
+ * the viewer needs: blend mode, emissive multiplier, and the diffuse layer's
+ * image path + colour-channel (team colour) setting.
+ */
+function m3MaterialInfoRaw(buf) {
+  const rev = (s) => s.split('').reverse().join('');
+  const headerOff = buf.readUInt32LE(4);
+  const tableCount = buf.readUInt32LE(8);
+  const tables = [];
+  for (let i = 0; i < tableCount; i++) {
+    const p = headerOff + i * 16;
+    if (p + 16 > buf.length) break;
+    tables.push({
+      tag: rev(buf.subarray(p, p + 4).toString('latin1')),
+      off: buf.readUInt32LE(p + 4),
+      cnt: buf.readUInt32LE(p + 8),
+      ver: buf.readUInt32LE(p + 12),
+    });
+  }
+  const mats = tables.find((t) => t.tag === 'MAT_' && t.cnt > 0);
+  if (!mats) return null;
+  let stride = M3_MAT_STRIDE[mats.ver];
+  if (!stride) {
+    const next = tables.filter((t) => t.off > mats.off && t.cnt > 0).sort((a, b) => a.off - b.off)[0];
+    if (!next) return null;
+    stride = Math.floor((next.off - mats.off) / mats.cnt);
+  }
+  // MAT_ v20 inserted 12 extra bytes before the layer references.
+  const layerBase = mats.ver >= 20 ? 64 : 52;
+  if (stride <= layerBase + 12) return null;
+  const readDiffuse = (indexId) => {
+    const lt = tables[indexId];
+    if (!lt || lt.tag !== 'LAYR') return { path: '', ccs: 0, hasLayer: false };
+    const lo = lt.off;
+    if (lo + 48 > buf.length) return { path: '', ccs: 0, hasLayer: true };
+    const pathId = buf.readUInt32LE(lo + 8);
+    const ch = tables[pathId];
+    let p = '';
+    if (ch && ch.tag === 'CHAR' && ch.cnt > 0) {
+      p = buf.subarray(ch.off, ch.off + Math.min(ch.cnt, 260)).toString('utf8').replace(/\0.*$/, '');
+    }
+    return { path: p, ccs: buf.readUInt32LE(lo + 44), hasLayer: true };
+  };
+  const materials = {};
+  for (let k = 0; k < mats.cnt; k++) {
+    const p = mats.off + k * stride;
+    if (p + layerBase + 12 > buf.length) break;
+    const blend = buf.readUInt32LE(p + 20);
+    const emis = buf.readFloatLE(p + 48);
+    let matName = '';
+    const nch = tables[buf.readUInt32LE(p + 4)];
+    if (nch && nch.tag === 'CHAR' && nch.cnt > 0) {
+      matName = buf.subarray(nch.off, nch.off + Math.min(nch.cnt, 80)).toString('utf8').replace(/\0.*$/, '');
+    }
+    const layerId = buf.readUInt32LE(p + layerBase + 4);
+    const dl = readDiffuse(layerId);
+    const dlPath = dl.path.replace(/\\/g, '/');
+    materials['material_' + k] = {
+      teamColor: dl.hasLayer ? dl.ccs !== 0 : true,
+      blend: blend < 8 ? blend : 0,
+      emissive: Number.isFinite(emis) && emis > 0 ? Math.round(emis * 100) / 100 : 1,
+      diffuse: dlPath.split('/').pop().toLowerCase(),
+      name: matName,
+      // 视频贴图（蒙斯克合作单位的电视雪花背景 video_static.ogv）：静态查看器无法播放，
+      // 隐藏该面片，否则贴图缺失会显示成一块纯色板盖住头像。
+      hide: /^Mat_Immortal_Shield/i.test(matName) || (dlPath !== '' && !/\.(dds|tga|png|jpe?g)$/i.test(dlPath)),
+    };
+  }
+  return { materials, uvScroll: {} };
+}
+
 function m3MaterialInfo(m3File) {
-  const parser = new M3Parser.Model();
-  parser.load(fs.readFileSync(m3File));
+  const info = m3MaterialInfoBase(m3File);
+  // 蒙斯克合作单位的虫族奴仆（跳虫/刺蛇/雷兽）头像是"受损视频信号"风格：模型外叠了
+  // 好几层贴在镜头前的雪花视频、扫描线、故障闪光面片。静态查看器放不了 ogv 视频，
+  // 这些无贴图叠层会变成整块白/彩色板盖住头像，所以整组隐藏，只保留模型本体。
+  const mats = info && info.materials ? Object.values(info.materials) : [];
+  const isImg = (d) => /\.(dds|tga|png|jpe?g)$/i.test(d || '');
+  if (mats.some((m) => m.diffuse && !isImg(m.diffuse))) {
+    for (const m of mats) {
+      if (!m.diffuse || !isImg(m.diffuse)) m.hide = true;
+    }
+  }
+  return info;
+}
+
+function m3MaterialInfoBase(m3File) {
+  let parsed = null;
+  try {
+    parsed = m3MaterialInfoParsed(m3File);
+  } catch (e) {
+    parsed = null;
+  }
+  const hasMats = parsed && Object.keys(parsed.materials).length > 0;
+  // 容错解析会跳过读不了的表（如 LAYR v26）：此时材质名字/混合模式有了，但漫反射层
+  // 是空的，队伍色会默认开启导致整个模型被染成队伍色（精英陆战队员肖像全蓝）。
+  // 任何材质缺漫反射层时，用字节级解析补全贴图名和队伍色遮罩位。
+  const needsRaw = !hasMats || Object.values(parsed.materials).some((m) => m.layerMissing);
+  if (needsRaw) {
+    try {
+      const raw = m3MaterialInfoRaw(fs.readFileSync(m3File));
+      if (raw && Object.keys(raw.materials).length) {
+        if (!hasMats) return raw;
+        for (const [k, m] of Object.entries(parsed.materials)) {
+          const r = raw.materials[k];
+          if (m.layerMissing && r) {
+            if (r.diffuse) m.diffuse = r.diffuse;
+            m.teamColor = r.teamColor;
+          }
+          if (r && !m.name && r.name) m.name = r.name;
+          if (r && r.hide) m.hide = true;
+          delete m.layerMissing;
+        }
+        return parsed;
+      }
+    } catch (e) {
+      // Keep the parsed result below.
+    }
+  }
+  if (parsed) {
+    for (const m of Object.values(parsed.materials)) delete m.layerMissing;
+    return parsed;
+  }
+  return { materials: {}, uvScroll: {} };
+}
+
+function m3MaterialInfoParsed(m3File) {
+  const parser = { model: parseM3File(m3File) };
   const mm = parser.model;
   const get = (x) => (Array.isArray(x) ? x : (x && typeof x.get === 'function' ? x.get() : x));
   const str = (r) => {
@@ -400,12 +569,33 @@ function m3MaterialInfo(m3File) {
     const matName = 'material_' + matIdx;
     const dlRef = mt.diffuseLayer;
     const dl = dlRef && dlRef.entries ? (get(dlRef) || [])[0] : null;
+    let diffuse = '';
+    try {
+      diffuse = dl && dl.imagePath && typeof dl.imagePath.get === 'function'
+        ? String(dl.imagePath.get() || '') : '';
+    } catch (e) { diffuse = ''; }
+    let materialName = '';
+    try {
+      materialName = mt.name && typeof mt.name.get === 'function' ? String(mt.name.get() || '') : '';
+    } catch (e) { materialName = ''; }
+    materialName = materialName.replace(/\0.*$/, '');
     materials[matName] = {
       teamColor: dl ? Number(dl.colorChannelSetting || 0) !== 0 : true,
       // M3 blend: 0 opaque, 1 alpha, 2/3 additive, 4/5 multiply — effects need
       // additive / alpha blending instead of the lit team-colour shader.
       blend: Number(mt.blendMode || 0),
       emissive: Number(mt.emisMult || 1),
+      // 材质自己的漫反射贴图文件名，用来判断能否套用 baseTextures 的全局覆盖贴图
+      // （例如攻城坦克肖像：背景材质用 *_bg_diff，驾驶员材质才用 *_diff）。
+      diffuse: diffuse.replace(/\\/g, '/').split('/').pop().toLowerCase(),
+      name: materialName,
+      // Mat_Immortal_Shield_Scroll 是神族护盾的能量网格滚动层（壁垒卫士等单位的护盾外壳），
+      // 游戏里只在护盾激活/受击时由着色器点亮，静态展示时整个表面铺满六边形网格，直接隐藏。
+      // 视频贴图（video_static.ogv）同样无法静态播放，隐藏避免出现纯色板。
+      hide: /^Mat_Immortal_Shield/i.test(materialName)
+        || (diffuse !== '' && !/\.(dds|tga|png|jpe?g)$/i.test(diffuse)),
+      // 有漫反射层引用却因表被跳过而读不到：交给字节级解析补全
+      layerMissing: Boolean(dlRef && dlRef.entries && !dl),
     };
     const uvId = dl && dl.uvOffset ? dl.uvOffset.animId : 0;
     if (!uvId) return;
@@ -428,6 +618,120 @@ function m3MaterialInfo(m3File) {
     }
   });
   return { materials, uvScroll };
+}
+
+/**
+ * Portrait models carry their own in-game camera as a bone named CameraPortrait.
+ * Its transform lives in bone.location/rotation.initValue or, more often, in
+ * the first keyframe of an STC track (any sequence works; the camera is static).
+ * The bone's inverse rotation maps the camera's local axes to world space:
+ * local -Z is the view direction and local +Y is up. m3-to-glb maps M3 (Z-up)
+ * to glTF (Y-up) as (x, y, z) -> (x, z, -y).
+ * Returns { pos, fwd, up, fov } in glTF space, or null when the M3 can't be
+ * parsed or has no portrait camera.
+ */
+function m3PortraitCamera(m3File) {
+  try {
+    const mm = parseM3File(m3File);
+    const get = (x) => (Array.isArray(x) ? x : (x && typeof x.get === 'function' ? x.get() : x));
+    const str = (r) => {
+      if (r == null) return '';
+      if (typeof r === 'string') return r;
+      const t = r.index && r.index[r.id];
+      return t && typeof t.entries === 'string' ? t.entries : '';
+    };
+    const cams = get(mm.cameras) || [];
+    if (!cams.length) return null;
+    const order = [
+      cams.find((c) => /CameraPortrait/i.test(str(c.name))),
+      cams.find((c) => /CameraAvatar/i.test(str(c.name))),
+      cams[0],
+    ].filter(Boolean);
+    const bones = get(mm.bones) || [];
+    const findTrack = (animId, ref) => {
+      if (!animId) return null;
+      for (const stc of get(mm.stc) || []) {
+        const animIds = get(stc.animIds) || [];
+        const refs = get(stc.animRefs) || [];
+        for (let i = 0; i < animIds.length; i++) {
+          if (animIds[i] !== animId) continue;
+          const r = refs[i] >>> 0;
+          const blocks = get(stc.sd[(r >>> 16) & 0xffff]);
+          const blk = blocks && blocks[r & 0xffff];
+          const vals = blk ? (get(blk.values) || []) : [];
+          if (vals.length) return Array.from(vals[0]);
+        }
+      }
+      const init = ref && ref.initValue;
+      if (init && init.length) return Array.from(init);
+      return null;
+    };
+    const qmul = (a, b) => [
+      a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+      a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+      a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+      a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ];
+    // 标准四元数旋转：把局部向量按 q 转到世界空间
+    const rotate = (q, v) => {
+      const qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+      const tx = 2 * (qy * v[2] - qz * v[1]);
+      const ty = 2 * (qz * v[0] - qx * v[2]);
+      const tz = 2 * (qx * v[1] - qy * v[0]);
+      return [
+        v[0] + qw * tx + (qy * tz - qz * ty),
+        v[1] + qw * ty + (qz * tx - qx * tz),
+        v[2] + qw * tz + (qx * ty - qy * tx),
+      ];
+    };
+    const toGltf = (v) => [v[0], v[2], -v[1]].map((x) => Math.round(x * 1e4) / 1e4);
+    const norm = (v) => {
+      const l = Math.hypot(v[0], v[1], v[2]) || 1;
+      return [v[0] / l, v[1] / l, v[2] / l];
+    };
+    // 相机骨骼不一定挂在根下（被感染的女妖 CameraPortrait 挂在 Dummy01 下），
+    // 沿父链把各级局部位置/旋转合成到世界空间；CameraPortrait 取不到时再试 CameraAvatar。
+    for (const pick of order) {
+      const boneIdx = pick.bone;
+      if (!(boneIdx >= 0 && boneIdx < bones.length)) continue;
+      const chain = [];
+      let cur = boneIdx;
+      let guard = 0;
+      let cyclic = false;
+      while (cur >= 0 && cur < bones.length && guard++ < 64) {
+        chain.push(cur);
+        cur = bones[cur].parent;
+      }
+      if (cur >= 0 && cur < bones.length) cyclic = true;
+      if (cyclic || !chain.length) continue;
+      let pos = [0, 0, 0];
+      let qw = [0, 0, 0, 1];
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const b = bones[chain[i]];
+        if (!b) continue;
+        const loc = findTrack(b.location && b.location.animId, b.location) || [0, 0, 0];
+        const rot = findTrack(b.rotation && b.rotation.animId, b.rotation) || [0, 0, 0, 1];
+        const rl = rotate(qw, loc);
+        pos = [pos[0] + rl[0], pos[1] + rl[1], pos[2] + rl[2]];
+        if (rot.length === 4) qw = qmul(qw, rot);
+      }
+      if (Math.abs(pos[0]) + Math.abs(pos[1]) + Math.abs(pos[2]) < 1e-4) continue;
+      const ql = Math.hypot(qw[0], qw[1], qw[2], qw[3]) || 1;
+      qw = [qw[0] / ql, qw[1] / ql, qw[2] / ql, qw[3] / ql];
+      const out = {
+        pos: toGltf(pos),
+        fwd: toGltf(norm(rotate(qw, [0, 0, -1]))),
+        up: toGltf(norm(rotate(qw, [0, 1, 0]))),
+        fov: 0,
+      };
+      const rawFov = pick.fieldOfView ? Number(pick.fieldOfView.initValue) : 0;
+      out.fov = rawFov > 0.05 && rawFov < 2.5 ? Math.round(rawFov * 1e4) / 1e4 : 0;
+      return out;
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
 }
 
 /**
@@ -573,6 +877,12 @@ function extractUnit(storagePath, job, outDir) {
   } catch (e) {
     // Fall back to team colour on every material and no UV scroll.
   }
+  let portraitCamera = null;
+  try {
+    portraitCamera = m3PortraitCamera(m3File);
+  } catch (e) {
+    // Portrait camera is optional; the viewer falls back to bounding-box framing.
+  }
   try {
     writeEmbeddedTextures(glb, texturesOut, overrides);
   } catch (e) {
@@ -629,6 +939,8 @@ function extractUnit(storagePath, job, outDir) {
     sounds: soundResult,
     materials: matInfo.materials,
     uvScroll: matInfo.uvScroll,
+    camera: portraitCamera,
+    baseAlbedo: base.albedo ? path.basename(normPath(base.albedo)).toLowerCase() : '',
   };
   fs.writeFileSync(path.join(outDir, 'result.json'), JSON.stringify(result, null, 2), 'utf8');
   return result;
