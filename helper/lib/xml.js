@@ -57,7 +57,26 @@ function newEntry(tag, attrs) {
     tokens: {},
     info: {},
     cards: [],
+    deaths: [],
   };
+}
+
+// DeathArray is keyed by `index` (Normal / Blast / Fire …), DeathCustoms by `Name`.
+function deathKey(d) {
+  const a = d.attrs || {};
+  return d.kind === 'DeathCustoms' ? 'C:' + (a.Name || '') : 'A:' + (a.index || '');
+}
+
+function mergeDeaths(oldList, newList) {
+  const out = (oldList || []).slice();
+  const pos = new Map();
+  out.forEach((d, i) => pos.set(deathKey(d), i));
+  for (const d of newList || []) {
+    const k = deathKey(d);
+    if (pos.has(k)) out[pos.get(k)] = d;
+    else { pos.set(k, out.length); out.push(d); }
+  }
+  return out;
 }
 
 /**
@@ -77,6 +96,7 @@ function parseCatalog(xml, source) {
   let cardId = '';
   let cardKey = '';
   let cardAuto = 0;
+  let curDeath = null;
 
   const parser = new SaxesParser({ xmlDecl: false });
   parser.on('opentag', (node) => {
@@ -96,6 +116,14 @@ function parseCatalog(xml, source) {
     if (!current) return;
 
     if (depth === 2) {
+      // 死亡表现：<DeathArray index="Fire" ModelLink="MarineDeathFire"/> 的属性形式，
+      // 以及 <DeathArray index="Normal"><AnimProps value="Death"/><ModelLink value="…"/></DeathArray>
+      // 的子元素形式都收进 entry.deaths。
+      if (node.name === 'DeathArray' || node.name === 'DeathCustoms') {
+        curDeath = { kind: node.name, attrs, fields: {} };
+        current.deaths.push(curDeath);
+        return;
+      }
       if (node.name === 'InfoArray') {
         info = attrs;
         return;
@@ -129,6 +157,14 @@ function parseCatalog(xml, source) {
       return;
     }
 
+    if (depth === 3 && curDeath) {
+      let v;
+      if (attrs.value !== undefined) v = attrs.value;
+      else if (attrs.Link !== undefined) v = attrs.Link;
+      else if (attrs.Model !== undefined) v = attrs.Model;
+      if (v !== undefined) curDeath.fields[node.name] = String(v);
+      return;
+    }
     if (depth === 3 && info && node.name === 'Unit' && attrs.value !== undefined) {
       info._unit = String(attrs.value);
     }
@@ -139,6 +175,7 @@ function parseCatalog(xml, source) {
 
   parser.on('closetag', () => {
     const name = stack.pop();
+    if (curDeath && stack.length === 2) curDeath = null;
     if (name === 'CardLayouts') { cardMode = false; cardId = ''; }
     if (name === 'InfoArray') {
       if (current && info) {
@@ -160,6 +197,7 @@ function parseCatalog(xml, source) {
         for (const [k, v] of Object.entries(current.lists)) old.lists[k] = v; // replace per tag
         for (const [k, v] of Object.entries(current.info)) old.info[k] = v;
         if (current.cards.length) old.cards = mergeCards(old.cards, current.cards);
+        if (current.deaths.length) old.deaths = mergeDeaths(old.deaths, current.deaths);
         for (const [k, v] of Object.entries(current.attrs)) old.attrs[k] = v;
         for (const [k, v] of Object.entries(current.tokens)) old.tokens[k] = v;
         if (current.parent) old.parent = current.parent;
@@ -169,6 +207,7 @@ function parseCatalog(xml, source) {
       }
       current = null;
       cardMode = false;
+      curDeath = null;
     }
   });
 
@@ -182,4 +221,4 @@ function parseCatalog(xml, source) {
   return byType;
 }
 
-module.exports = { parseCatalog, mergeCards, ENTRY_TAGS, LIST_TAGS };
+module.exports = { parseCatalog, mergeCards, mergeDeaths, ENTRY_TAGS, LIST_TAGS };

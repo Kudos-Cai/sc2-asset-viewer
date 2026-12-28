@@ -9,7 +9,7 @@
 
 ## 下载
 
-- **Release**：<https://github.com/Kudos-Cai/sc2-asset-viewer/releases> —— 下载 `sc2-asset-viewer-v1.0.2-win64.zip`，解压后双击 `星际2素材查看器.exe`。
+- **Release**：<https://github.com/Kudos-Cai/sc2-asset-viewer/releases> —— 下载 `sc2-asset-viewer-v1.0.3-win64.zip`，解压后双击 `星际2素材查看器.exe`。
 - 压缩包不含任何游戏素材；需要本地已安装《星际争霸2》客户端，首次启动会自动扫描生成目录与图标（约 1–2 分钟）。
 
 ## 直接运行
@@ -42,6 +42,7 @@ build/
 - **属性面板**：生命、护盾、能量、护甲、移速、视野、半径、补给、造价、训练/建造时间、属性标签、移动类型；武器（伤害、射程、周期、DPS、目标）；技能名称与图标。
 - **武器/技能模型**：从 `CActorAction` 的 Launch/Missile/Impact 模型字段、`CEffect*` 效果链和 `CAbilMorph` 变形目标中解析关联模型，在武器/技能下方列出模型名与 `.m3` 文件名；点“预览”会把该导弹/枪口火焰/命中特效/变形目标模型加载到 3D 视口，并有“返回单位”按钮。
 - **变形动画**：坦克的攻城模式、维京的机甲/战机模式、恶火/恶蝠等 Morph 卡按钮会加载对应的专属变形模型（如 `SiegeTankMorph.m3`、`VikingMorph.m3`），并播放 `Morph Start_full` / `Morph End_full`。
+- **死亡动画**：从 `CActorUnit` 的 `DeathArray` / `DeathCustoms` 解析各死亡变体的独立模型（机械单位的爆炸死亡如 `SiegeTankDeathEx1.m3`；陆战队员的普通/爆炸/火焰烧死/酸液溶解/撕裂/被吞噬等），在右栏“死亡动画”一节列出，点“预览”加载该死亡模型并播放 `Death` 动画；主模型没有死亡片段时（大多数单位如此），3D 视口下方的“死亡”快捷按钮会自动切换到普通死亡模型。
 - **3D 预览**：左键拖拽旋转、滚轮缩放、右键拖拽平移；自动取景。空中单位（UnitData `PlaneArray` 仅含 Air）会悬浮在地面上方并带一块柔和地面投影，不贴地显示。队伍色只作用于 M3 漫反射图层保留 alpha 的材质（`colorChannelSetting != 0`），攻城坦克的履带材质不会被染成队伍色；履带等图层带 `uvOffset` 轨道的模型在播放对应动画（如坦克 Walk / 转向）时贴图按 M3 轨道速度滚动，履带会跟着动。反照率/自发光贴图在着色器里显式做 sRGB→线性解码（Compatibility 渲染器下运行时加载的 ImageTexture 不会按 `source_color` 提示自动转换），避免虫族等贴图整体发白过亮。基础法线贴图在抽取时从 SC2 的 DXT5nm 打包（X 在 alpha、Y 在 green）还原为标准 RGB 切线空间法线，光照凹凸正确。
 - **动画**：读取 m3 + `.m3a` 的全部动画；待机/移动/攻击/施法/死亡/胜利/舞蹈快捷按钮，完整下拉列表，暂停、循环、0.25×–2× 速度。导入 glb 后会按原 M3 `SEQS` 的 interval 裁剪每个片段的长度，修正了导出器把关键帧尾部算进片段导致“移动/攻击动画又慢又怪”的问题（例如陆战队员 Walk 0.667 秒、Attack 1.0 秒、Stand 2.667 秒）。蒙皮改用 M3 自带的 `absoluteInverseBoneRestPositions` 作为逆绑定矩阵（m3-to-glb 原本按骨骼初始值现算，和实际绑定姿势不一致，会让陆战队员等模型驼背、姿势扭曲）。
 - **队伍颜色**：SC2 原版 14 色色板 + 开关。按 SC2 规则用漫反射贴图的 alpha 通道作遮罩，`mix(队伍色, 贴图颜色, alpha)`；同时优先使用干净的 `<模型>_diffuse.dds` 覆盖模型自带的血迹/死亡贴图。

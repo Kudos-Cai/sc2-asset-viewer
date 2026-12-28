@@ -27,6 +27,9 @@ const TEAM_COLORS := [
 	[40, 40, 40], [0, 0, 0],
 ]
 
+## 目录数据结构版本（catalog.json 的 schema 字段）：低于此版本时自动重新扫描 GameData。
+## v2: 新增单位死亡动画模型（deaths）；过滤转场/剧情背景板占位头像。
+const CATALOG_SCHEMA := 2
 const ANIM_PATTERNS := {
 	"待机": ["stand", "idle"],
 	"移动": ["walk", "run", "move"],
@@ -89,6 +92,7 @@ var _count_label: Label
 var _left_stack: Control
 
 var _detail_box: VBoxContainer
+var _detail_scroll: ScrollContainer
 var _detail_icon: TextureRect
 var _detail_name: Label
 var _detail_sub: Label
@@ -195,6 +199,8 @@ var _debug_no_emissive := false
 var _debug_no_team := false
 var _debug_card := ""
 var _debug_related_index := 0
+var _debug_death := -1
+var _debug_detail_scroll := -1
 var _debug_portrait_yaw := 0.0
 var _debug_portrait_zoom := 1.0
 var _no_mesh_model := false
@@ -237,6 +243,8 @@ func _ready() -> void:
 		_show_model_overlay("未找到星际2客户端\n请在“设置”里选择客户端目录")
 	elif _catalog_build == 0:
 		# 首次运行（或 data 目录被删）：自动扫描客户端生成目录与图标
+		_start_catalog_rebuild()
+	elif int(_catalog.get("schema", 1)) < CATALOG_SCHEMA:
 		_start_catalog_rebuild()
 	elif _storage_build > 0 and _catalog_build != _storage_build:
 		_start_catalog_rebuild()
@@ -290,6 +298,10 @@ func _ready() -> void:
 			_debug_card = uargs[i + 1]
 		elif uargs[i] == "--related-index" and i + 1 < uargs.size():
 			_debug_related_index = int(uargs[i + 1])
+		elif uargs[i] == "--death" and i + 1 < uargs.size():
+			_debug_death = int(uargs[i + 1])
+		elif uargs[i] == "--detail-scroll" and i + 1 < uargs.size():
+			_debug_detail_scroll = int(uargs[i + 1])
 		elif uargs[i] == "--portrait-yaw" and i + 1 < uargs.size():
 			_debug_portrait_yaw = float(uargs[i + 1])
 		elif uargs[i] == "--portrait-zoom" and i + 1 < uargs.size():
@@ -314,6 +326,11 @@ func _ready() -> void:
 		_debug_do_transform()
 	if _debug_related:
 		_debug_do_related()
+	if _debug_death >= 0:
+		var dlist: Array = _current_unit.get("deaths", []) if _current_unit.get("deaths", null) is Array else []
+		if _debug_death < dlist.size() and dlist[_debug_death] is Dictionary:
+			var dm: Dictionary = dlist[_debug_death]
+			_preview_related_model(dm, str(dm.get("previewAnim", "Death")))
 	if shot_path != "":
 		_debug_capture(shot_path)
 
@@ -734,6 +751,7 @@ func _build_right_panel(parent: Control) -> void:
 	panel.add_child(col)
 
 	var scroll := ScrollContainer.new()
+	_detail_scroll = scroll
 	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	col.add_child(scroll)
@@ -1412,6 +1430,11 @@ func _update_details(u: Dictionary) -> void:
 			h.add_child(al)
 			_add_related_models(av, a.get("models", []))
 
+	var deaths: Array = u.get("deaths", [])
+	if not deaths.is_empty():
+		_section("死亡动画")
+		_add_related_models(_detail_box, deaths)
+
 	var model: Dictionary = u.get("model", {})
 	var mp := str(model.get("m3", ""))
 	if mp != "":
@@ -1445,7 +1468,7 @@ func _add_related_models(parent: Control, models: Array) -> void:
 		btn.text = "预览"
 		btn.custom_minimum_size.x = 48
 		btn.focus_mode = Control.FOCUS_NONE
-		btn.pressed.connect(_preview_related_model.bind(m, ""))
+		btn.pressed.connect(_preview_related_model.bind(m, str(m.get("previewAnim", ""))))
 		row.add_child(btn)
 
 
@@ -2888,6 +2911,17 @@ func _play_anim_category(label: String) -> void:
 				_anim_select.select(i)
 				break
 		_play_anim_name(found)
+		return
+	# 主模型没有死亡动画时（坦克、陆战队员等的死亡是独立模型），回退到死亡动画模型：
+	# 先找普通死亡，再依次试其它死亡变体（烧死、酸液等）。
+	if label == "死亡":
+		var deaths: Array = _current_unit.get("deaths", []) if _current_unit.get("deaths", null) is Array else []
+		for d in deaths:
+			if not (d is Dictionary) or str(d.get("m3", "")) == "":
+				continue
+			var anim := str(d.get("previewAnim", "Death"))
+			_preview_related_model(d, anim)
+			return
 
 
 func _toggle_anim_play() -> void:
@@ -3232,6 +3266,10 @@ func _debug_capture(path: String) -> void:
 			await get_tree().create_timer(0.4).timeout
 	else:
 		await get_tree().create_timer(0.4).timeout
+	if _debug_detail_scroll >= 0 and _detail_scroll != null:
+		await get_tree().process_frame
+		_detail_scroll.scroll_vertical = _debug_detail_scroll
+		await get_tree().create_timer(0.2).timeout
 	if _debug_export_dir != "":
 		_export_current(_debug_export_dir)
 	var img := get_viewport().get_texture().get_image()

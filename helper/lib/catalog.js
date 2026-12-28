@@ -3,7 +3,11 @@
 const crypto = require('crypto');
 const { Storage } = require('@jamiephan/casclib');
 const M3Module = require('mdx-m3-viewer/dist/cjs/parsers/m3').default;
-const { parseCatalog, mergeCards } = require('./xml');
+const { parseCatalog, mergeCards, mergeDeaths } = require('./xml');
+
+// 目录数据结构版本：结构新增字段（如 v2 的死亡动画 + 头像占位过滤）时递增，
+// 主程序发现已有 catalog.json 版本过低会自动重新扫描客户端。
+const CATALOG_SCHEMA = 2;
 
 const CATALOG_KINDS = [
   'unitdata', 'actordata', 'modeldata', 'buttondata', 'sounddata',
@@ -328,6 +332,7 @@ class MergedCatalog {
         for (const [k, v] of Object.entries(entry.lists)) old.lists[k] = v;
         for (const [k, v] of Object.entries(entry.info)) old.info[k] = v;
         if (entry.cards && entry.cards.length) old.cards = mergeCards(old.cards, entry.cards);
+        if (entry.deaths && entry.deaths.length) old.deaths = mergeDeaths(old.deaths, entry.deaths);
         for (const [k, v] of Object.entries(entry.attrs)) old.attrs[k] = v;
         for (const [k, v] of Object.entries(entry.tokens)) old.tokens[k] = v;
         if (entry.parent) old.parent = entry.parent;
@@ -399,6 +404,14 @@ class MergedCatalog {
     let found = [];
     for (const e of this.chain(tag, id)) {
       if (e.cards && e.cards.length) found = e.cards;
+    }
+    return found;
+  }
+
+  deaths(tag, id) {
+    let found = [];
+    for (const e of this.chain(tag, id)) {
+      if (e.deaths && e.deaths.length) found = mergeDeaths(found, e.deaths);
     }
     return found;
   }
@@ -856,6 +869,97 @@ function resolvePortrait(cat, index, unitId) {
   return null;
 }
 
+const DEATH_ORDER = [
+  'Normal', 'Blast', 'Fire', 'Disintegrate', 'Eviscerate', 'Eat', 'Squish', 'Silentkill',
+  'UnderConstruction', 'Flying', 'Detached', 'Empty', 'Timeout', 'TrainingComplete',
+  'Hallucination',
+];
+const DEATH_LABEL = {
+  Normal: '普通死亡', Blast: '爆炸', Fire: '火焰烧死', Disintegrate: '酸液溶解',
+  Eviscerate: '撕裂', Eat: '被吞噬', Squish: '压碎', Silentkill: '暗杀',
+  UnderConstruction: '建造中摧毁', Flying: '空中坠毁', Detached: '部件分离',
+  Empty: '空建筑', Timeout: '消失', TrainingComplete: '训练完成', Hallucination: '幻象消散',
+  Upgrade: '升级后死亡', UpgradedFire: '升级后火焰烧死', UpgradedAcid: '升级后酸液溶解',
+  UpgradedEviscerate: '升级后撕裂', Uprooted: '拔根后死亡', Death: '备用死亡',
+};
+const DEATH_CUSTOM_LABEL = {
+  DarkProtoss: '黑暗神族', BlackOps: '特别行动队',
+};
+
+/**
+ * 单位的死亡表现模型：CActorUnit 的 <DeathArray index="Fire" ModelLink="MarineDeathFire">
+ * 和 <DeathCustoms Name="…" ModelLink="…">（含 InheritsFrom 继承）。
+ * 坦克等机械单位的死亡是独立模型（SiegeTankDeath → SiegeTankDeathEx1.m3），
+ * 陆战队员则有普通/爆炸/烧死/酸液/撕裂/吞噬等多个变体模型。
+ */
+function resolveDeaths(store, cat, index, strings, actorId, mainM3, cache) {
+  const entries = cat.deaths('CActorUnit', actorId);
+  if (!entries.length) return [];
+  const actorTokens = cat.tokens('CActorUnit', actorId);
+  const unitName = cat.attr('CActorUnit', actorId, 'unitName');
+  if (unitName) actorTokens.unitName = unitName;
+  actorTokens.id = actorId;
+  const field = (e, name) => (e.fields && e.fields[name] !== undefined ? e.fields[name] : e.attrs && e.attrs[name]);
+  const customByName = new Map();
+  for (const e of entries) {
+    if (e.kind === 'DeathCustoms' && e.attrs && e.attrs.Name) customByName.set(e.attrs.Name, e);
+  }
+  const resolveCustom = (e) => {
+    let cur = e;
+    const seen = new Set();
+    while (cur && !seen.has(cur) && seen.size < 8) {
+      seen.add(cur);
+      if (field(cur, 'ModelLink')) return cur;
+      const inh = cur.attrs && cur.attrs.InheritsFrom;
+      if (!inh || !customByName.has(inh)) break;
+      cur = customByName.get(inh);
+    }
+    return e;
+  };
+  const rankOf = (name) => {
+    const i = DEATH_ORDER.indexOf(name);
+    return i >= 0 ? i : DEATH_ORDER.length;
+  };
+  const ordered = entries.slice().sort((a, b) => {
+    const ka = a.kind === 'DeathCustoms' ? (a.attrs.Name || '') : (a.attrs.index || '');
+    const kb = b.kind === 'DeathCustoms' ? (b.attrs.Name || '') : (b.attrs.index || '');
+    return rankOf(ka) - rankOf(kb);
+  });
+  const out = [];
+  const seenM3 = new Set();
+  for (const raw of ordered) {
+    const e = raw.kind === 'DeathCustoms' ? resolveCustom(raw) : raw;
+    let link = field(e, 'ModelLink');
+    if (!link) continue;
+    link = substitute(link, actorTokens);
+    if (link.indexOf('##') >= 0 || /^Invisible$/i.test(link)) continue;
+    const key = raw.kind === 'DeathCustoms' ? (raw.attrs.Name || '') : (raw.attrs.index || '');
+    // 通用低质量死亡模型（TerranSmallUnitDeathLow 等）和布娃娃/反重力物理变体不列出
+    if (/^(Ragdoll|AntiGrav)/i.test(key) || /DeathLow$/i.test(link)) continue;
+    const varMatch = /^Variation(\d+)$/.exec(key);
+    const label = DEATH_LABEL[key] || DEATH_CUSTOM_LABEL[key]
+      || (varMatch ? '死亡变体 ' + (parseInt(varMatch[1], 10) + 1) : (key || '死亡'));
+    let detail = null;
+    if (cat.get('CModel', link)) {
+      detail = modelDetailForId(store, cat, index, link, label, '死亡', cache);
+    }
+    if (!detail) {
+      const resolved = resolveActorModelId(cat, link);
+      if (resolved && resolved !== link) {
+        detail = modelDetailForId(store, cat, index, resolved, label, '死亡', cache);
+      }
+    }
+    if (!detail || !detail.m3) continue;
+    if (detail.m3 === mainM3) continue;
+    if (seenM3.has(detail.m3)) continue;
+    seenM3.add(detail.m3);
+    detail.previewAnim = 'Death';
+    out.push(detail);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 function modelDetailForId(store, cat, index, modelId, label, kind, cache) {
   if (!modelId) return null;
   if (cache && cache.has(modelId)) {
@@ -1283,6 +1387,7 @@ function buildUnit(store, cat, index, strings, trainTimes, unitId, profile, ctx)
     weapons: resolveWeapons(store, cat, index, strings, ctx.effectIndex, unitId, ctx.modelCache),
     abilities: resolveAbilities(store, cat, index, strings, ctx.effectIndex, ctx.abilityIndex, unitId, ctx.modelCache),
     cards: resolveCards(store, cat, index, strings, unitId, ctx.abilityIndex, ctx.effectIndex, ctx.modelCache),
+    deaths: resolveDeaths(store, cat, index, strings, actorId, model.m3, ctx.modelCache),
     sounds: unitSounds(cat, index, unitId, actorId),
   };
   return unit;
@@ -1292,6 +1397,7 @@ async function buildCatalog(storePath, options = {}) {
   const store = new Store(storePath);
   const index = buildAssetIndex(store);
   const result = {
+    schema: CATALOG_SCHEMA,
     build: store.info.buildNumber,
     product: store.info.codeName,
     generatedAt: new Date().toISOString(),
